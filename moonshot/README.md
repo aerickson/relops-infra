@@ -164,10 +164,13 @@ uv run oneshot_batch.py oneshot_2404_wayland_talos.sh --hosts-file hosts.txt --c
 uv run oneshot_batch.py oneshot_linux.sh 056 057 --role gecko_t_linux_2404_talos_wayland --os-version 2404
 ```
 
-Add `--tui` for live queue counts, active-host elapsed time, and host logs.
+Interactive terminals open the dashboard with live queue counts, active-host
+elapsed time, and host logs. Use `--no-tui` for plain output, which is also
+the default when output is redirected.
 Use ↑/↓ to select a host, `f` to follow the active host, Tab for batch events,
-and Page Up/Down to browse recent output. Space pauses the queue after the
-current host finishes. Press Space again to resume the queue.
+and Page Up/Down to browse recent output. The dashboard ignores mouse-wheel
+input. Space pauses the queue after the current host finishes. Press Space
+again to resume the queue.
 
 In either interface, press Ctrl-C once to finish the active oneshot and exit
 before starting the next host. Press Ctrl-C again to terminate the active
@@ -185,7 +188,7 @@ any host fails.
 Set `batch_dir` to the directory printed at startup and use the same environment:
 
 ```bash
-uv run oneshot_batch.py --resume "$batch_dir" --confirm --tui
+uv run oneshot_batch.py --resume "$batch_dir" --confirm
 uv run oneshot_batch.py --watch "$batch_dir"
 ```
 

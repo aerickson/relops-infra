@@ -12,6 +12,17 @@ from pathlib import Path
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 FINISHED = ("succeeded", "previewed", "bootstrap_started")
 LOG_WINDOW = 128 * 1024
+DASHBOARD_KEYS = {
+    curses.KEY_UP,
+    curses.KEY_DOWN,
+    curses.KEY_PPAGE,
+    curses.KEY_NPAGE,
+    curses.KEY_END,
+    ord("f"),
+    ord("\t"),
+    ord(" "),
+    ord("q"),
+}
 
 
 def elapsed(started_at: str) -> str:
@@ -36,6 +47,21 @@ def log_tail(path: Path) -> list[str]:
     ]
 
 
+def read_dashboard_key(screen: curses.window) -> int:
+    # Limit input work per frame so a burst of wheel events cannot stall the runner.
+    deadline = time.monotonic() + 0.02
+    for _ in range(32):
+        key = screen.getch()
+        if key == -1 or key in DASHBOARD_KEYS:
+            return key
+        if key == curses.KEY_MOUSE:
+            with suppress(curses.error):
+                curses.getmouse()
+        if time.monotonic() >= deadline:
+            break
+    return -1
+
+
 class BatchView:
     def __init__(
         self, screen: curses.window, directory: Path, *, read_only: bool = False
@@ -48,6 +74,11 @@ class BatchView:
         self.scroll = 0
         self.colors = {}
         self.screen.nodelay(True)
+        # Request mouse reports so the terminal does not turn wheel input into arrows.
+        # Consume them without waiting for a click sequence or using them as navigation.
+        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        curses.mouseinterval(0)
+        curses.set_escdelay(25)
         with suppress(curses.error):
             curses.curs_set(0)
         if curses.has_colors():
@@ -71,8 +102,8 @@ class BatchView:
 
     def refresh(self, state: dict, notice: str = "") -> int:
         screen = self.screen
+        key = read_dashboard_key(screen)
         height, width = screen.getmaxyx()
-        key = screen.getch()
         hosts = state["hosts"]
         names = list(hosts)
         active = next(

@@ -354,18 +354,23 @@ def main() -> int:
         help="retry failed or interrupted hosts on resume",
     )
     parser.add_argument(
-        "--tui", action="store_true", help="show the interactive batch dashboard"
+        "--tui",
+        action=argparse.BooleanOptionalAction,
+        help="use the dashboard by default in an interactive terminal",
     )
     parser.add_argument(
         "--watch", type=Path, help="view an existing batch without controlling it"
     )
     args = parser.parse_intermixed_args()
 
-    if (args.tui or args.watch) and not (os.isatty(0) and os.isatty(1)):
+    interactive = (
+        os.isatty(0) and os.isatty(1) and os.environ.get("TERM", "") not in {"", "dumb"}
+    )
+    if (args.tui is True or args.watch) and not interactive:
         parser.error("the dashboard requires an interactive terminal")
     if args.watch:
         if (
-            args.tui
+            args.tui is not None
             or args.resume
             or args.script
             or args.hosts
@@ -379,6 +384,9 @@ def main() -> int:
             parser.exit(1, f"{parser.prog}: {error}\n")
         except KeyboardInterrupt:
             return 0
+
+    if args.tui is None:
+        args.tui = interactive
 
     if args.resume and any(
         [

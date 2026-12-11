@@ -146,6 +146,50 @@ Interactive wrapper: prompts for ILO and kickstart passwords, then calls `reimag
 - `flock` - Serializing reimage operations
 - `ssh` / `nc` - Remote host access and connectivity checks
 
+### Sequential batches
+
+Use `oneshot_batch.py` to run the same oneshot on a list of hosts, in order.
+Supply worker numbers, short names, or FQDNs on the command line or in a
+`--hosts-file` with whitespace-separated entries and optional `#` comments.
+Repeated hosts run once, at their first position in the list.
+
+```bash
+# Preview the Wayland Talos batch
+uv run oneshot_batch.py oneshot_2404_wayland_talos.sh 056 057 058
+
+# Execute the batch with a host list
+uv run oneshot_batch.py oneshot_2404_wayland_talos.sh --hosts-file hosts.txt --confirm
+
+# Use the low-level oneshot with an explicit role and OS
+uv run oneshot_batch.py oneshot_linux.sh 056 057 --role gecko_t_linux_2404_talos_wayland --os-version 2404
+```
+
+Each batch has its own timestamped directory under `logs/`. Its `status.json`
+tracks each host's state, attempt count, timestamps, and exit code. The
+`status.log` records events, and each host log captures the command and output
+from every attempt. The batch stops at the first failure by default. Use
+`--keep-going` to process the remaining hosts and return a nonzero status if
+any host fails.
+
+Set `batch_dir` to the directory printed at startup and use the same environment:
+
+```bash
+uv run oneshot_batch.py --resume "$batch_dir" --confirm
+```
+
+Resume skips completed hosts and processes queued ones. After checking the
+logs and the state of any failed or interrupted host, add `--retry-incomplete`
+if it is safe to rerun its oneshot from the beginning. Use `--confirm` again
+when resuming an execution batch. Resume returns a nonzero status as long as
+hosts still need attention.
+
+The runner passes through the environment used by the selected script and
+accepts `--ronin-settings` for the standard wrappers and `oneshot_linux.sh`.
+For hardened Talos, set the environment variables required by the wrapper.
+The 18.04 hardened wrapper leaves the final reboot for the operator during a
+batch. The 24.04 hardened wrapper returns once it launches the remote bootstrap,
+so the next host can start while that bootstrap is still running.
+
 ### oneshot_linux.sh
 
 Generic orchestration script for complete reimage and Puppet convergence workflow.

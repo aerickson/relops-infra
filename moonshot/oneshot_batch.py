@@ -2,18 +2,24 @@
 """Run a Moonshot oneshot on one host at a time."""
 
 import argparse
+import curses
 import fcntl
 import json
+import os
 import re
 import shlex
+import signal
 import subprocess
+import time
 from collections import Counter
+from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import TextIO
 
 from moonshot_lib import hostname_to_cart
+from oneshot_batch_tui import BatchView, watch_batch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 GENERIC = "oneshot_linux.sh"
@@ -94,34 +100,111 @@ def timestamp() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def record(status: TextIO, message: str) -> None:
-    line = f"{timestamp()} {message}"
-    print(line, flush=True)
-    print(line, file=status, flush=True)
-
-
 def save_state(directory: Path, state: dict) -> None:
     temporary = directory / ".status.json.tmp"
     temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     temporary.replace(directory / "status.json")
 
 
-def run_batch(commands, directory, args, state, lock_fd: int) -> int:
+class BatchControl:
+    def __init__(self) -> None:
+        self.interrupts = 0
+        self.paused = False
+
+    def interrupt(self, _signum, _frame) -> None:
+        self.interrupts += 1
+
+
+def run_oneshot(
+    command: list[str],
+    log,
+    lock_fd: int,
+    confirm: bool,
+    control: BatchControl,
+    tick: Callable[[], None],
+) -> int:
+    # Give the worker its own process group so the first Ctrl-C only reaches the runner.
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        pass_fds=(lock_fd,),
+        start_new_session=True,
+    ) as process:
+        try:
+            if process.stdin is not None:
+                with suppress(BrokenPipeError), process.stdin:
+                    if confirm:
+                        process.stdin.write(b"y")
+            while process.poll() is None:
+                tick()
+                if control.interrupts >= 2:
+                    break
+                time.sleep(0.1)
+        finally:
+            if process.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+        return process.wait()
+
+
+def run_batch(
+    commands, directory, args, state, lock_fd: int, control: BatchControl, screen=None
+) -> tuple[int, str]:
     hosts = state["hosts"]
-    eligible = {"queued"}
-    if args.retry_incomplete:
-        eligible |= INCOMPLETE
+    eligible = {"queued"} | (INCOMPLETE if args.retry_incomplete else set())
     queue = [host for host in commands if hosts[host]["status"] in eligible]
+    view = BatchView(screen, directory) if screen is not None else None
+    notice = ""
+    reported_interrupts = 0
     with (directory / "status.log").open("a", encoding="utf-8") as status:
+
+        def log_event(message: str) -> None:
+            line = f"{timestamp()} {message}"
+            print(line, file=status, flush=True)
+            if view is None:
+                print(line, flush=True)
+
+        def tick() -> None:
+            nonlocal notice, reported_interrupts
+            if view is not None:
+                key = view.refresh(state, notice)
+                if key == ord(" ") and not control.interrupts:
+                    control.paused = not control.paused
+                    notice = (
+                        "Paused between hosts. Space resumes the queue."
+                        if control.paused
+                        else ""
+                    )
+                    log_event("Queue paused" if control.paused else "Queue resumed")
+                elif key == ord("q") and not control.interrupts:
+                    control.interrupt(None, None)
+            if control.interrupts > reported_interrupts:
+                notice = "Exiting when the current oneshot finishes. Press Ctrl-C again to stop now."
+                if control.interrupts >= 2:
+                    notice = "Stopping the current oneshot now."
+                log_event(notice)
+                reported_interrupts = control.interrupts
+
         mode = "execute" if args.confirm else "dry run"
-        record(status, f"{args.script} ({mode})")
-        record(status, f"Queue ({len(queue)}): {' '.join(queue)}")
+        log_event(f"{args.script} ({mode})")
+        log_event(f"Queue ({len(queue)}): {' '.join(queue)}")
 
         for index, host in enumerate(queue, start=1):
+            tick()
+            while control.paused and not control.interrupts:
+                time.sleep(0.1)
+                tick()
+            if control.interrupts:
+                break
+
             command = commands[host]
             entry = hosts[host]
             log_path = directory / f"{host}.log"
             with log_path.open("ab") as log:
+                if control.interrupts:
+                    break
                 entry.update(
                     status="running",
                     attempts=entry["attempts"] + 1,
@@ -130,31 +213,23 @@ def run_batch(commands, directory, args, state, lock_fd: int) -> int:
                     exit_code=None,
                 )
                 save_state(directory, state)
-                record(status, f"START {index}/{len(queue)} {host} ({log_path.name})")
+                log_event(f"START {index}/{len(queue)} {host} ({log_path.name})")
                 log.write(f"\n{entry['started_at']} $ {shlex.join(command)}\n".encode())
                 log.flush()
                 try:
                     result = 0
                     # The low-level script has no dry-run mode.
                     if args.confirm or args.script != GENERIC:
-                        result = subprocess.run(
-                            command,
-                            input=b"y" if args.confirm else b"",
-                            stdout=log,
-                            stderr=subprocess.STDOUT,
-                            check=False,
-                            pass_fds=(lock_fd,),
-                        ).returncode
-                except KeyboardInterrupt:
-                    entry.update(status="interrupted", finished_at=timestamp())
-                    save_state(directory, state)
-                    record(status, f"INTERRUPTED {host}")
-                    return 130
+                        result = run_oneshot(
+                            command, log, lock_fd, args.confirm, control, tick
+                        )
                 except OSError as error:
                     log.write(f"{error}\n".encode())
                     result = 1
 
-            if result != 0:
+            if control.interrupts >= 2 and result == -signal.SIGKILL:
+                outcome = "interrupted"
+            elif result != 0:
                 outcome = "failed"
             elif not args.confirm:
                 outcome = "previewed"
@@ -164,15 +239,14 @@ def run_batch(commands, directory, args, state, lock_fd: int) -> int:
                 outcome = "succeeded"
             entry.update(status=outcome, finished_at=timestamp(), exit_code=result)
             save_state(directory, state)
-            record(status, f"{outcome.upper()} {host} (exit {result})")
-            if result and not args.keep_going:
+            log_event(f"{outcome.upper()} {host} (exit {result})")
+            if control.interrupts or (result and not args.keep_going):
                 break
 
         counts = Counter(entry["status"] for entry in hosts.values())
-        record(
-            status, "Batch status: " + ", ".join(f"{n} {s}" for s, n in counts.items())
-        )
-    return int(not counts.keys() <= COMPLETED)
+        summary = "Batch status: " + ", ".join(f"{n} {s}" for s, n in counts.items())
+        log_event(summary)
+    return (130 if control.interrupts else int(not counts.keys() <= COMPLETED)), summary
 
 
 def run_locked(
@@ -220,7 +294,23 @@ def run_locked(
             }
             save_state(directory, state)
         print(f"Batch logs: {directory}", flush=True)
-        return run_batch(commands, directory, args, state, lock.fileno())
+        control = BatchControl()
+        previous_handler = signal.signal(signal.SIGINT, control.interrupt)
+        try:
+            if args.tui:
+                result, summary = curses.wrapper(
+                    lambda screen: run_batch(
+                        commands, directory, args, state, lock.fileno(), control, screen
+                    )
+                )
+                print(summary, flush=True)
+            else:
+                result, _ = run_batch(
+                    commands, directory, args, state, lock.fileno(), control
+                )
+            return result
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
 
 
 def main() -> int:
@@ -263,7 +353,32 @@ def main() -> int:
         action="store_true",
         help="retry failed or interrupted hosts on resume",
     )
+    parser.add_argument(
+        "--tui", action="store_true", help="show the interactive batch dashboard"
+    )
+    parser.add_argument(
+        "--watch", type=Path, help="view an existing batch without controlling it"
+    )
     args = parser.parse_intermixed_args()
+
+    if (args.tui or args.watch) and not (os.isatty(0) and os.isatty(1)):
+        parser.error("the dashboard requires an interactive terminal")
+    if args.watch:
+        if (
+            args.tui
+            or args.resume
+            or args.script
+            or args.hosts
+            or args.hosts_file
+            or args.confirm
+        ):
+            parser.error("--watch takes only a batch directory")
+        try:
+            return curses.wrapper(watch_batch, args.watch.resolve())
+        except (OSError, ValueError, curses.error) as error:
+            parser.exit(1, f"{parser.prog}: {error}\n")
+        except KeyboardInterrupt:
+            return 0
 
     if args.resume and any(
         [
@@ -289,7 +404,7 @@ def main() -> int:
         started = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         directory = Path(mkdtemp(prefix=f"oneshot-batch-{started}-", dir=log_root))
         return run_locked(directory, args, commands)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, curses.error) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     except KeyboardInterrupt:
         return 130

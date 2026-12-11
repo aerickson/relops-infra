@@ -1,0 +1,211 @@
+"""Terminal dashboard for a running or saved Moonshot batch."""
+
+import curses
+import json
+import re
+import time
+from collections import Counter
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+FINISHED = ("succeeded", "previewed", "bootstrap_started")
+LOG_WINDOW = 128 * 1024
+
+
+def elapsed(started_at: str) -> str:
+    seconds = (datetime.now(UTC) - datetime.fromisoformat(started_at)).total_seconds()
+    return str(timedelta(seconds=max(0, int(seconds))))
+
+
+def log_tail(path: Path) -> list[str]:
+    try:
+        with path.open("rb") as log:
+            size = log.seek(0, 2)
+            start = max(0, size - LOG_WINDOW)
+            log.seek(start)
+            data = log.read(LOG_WINDOW)
+    except FileNotFoundError:
+        return []
+    lines = ANSI.sub("", data.decode(errors="replace")).splitlines()
+    if start and lines:
+        lines[0] = "[Showing recent output. See the log file for earlier lines.]"
+    return [
+        "".join(ch for ch in line.expandtabs(4) if ch.isprintable()) for line in lines
+    ]
+
+
+class BatchView:
+    def __init__(
+        self, screen: curses.window, directory: Path, *, read_only: bool = False
+    ):
+        self.screen = screen
+        self.directory = directory
+        self.read_only = read_only
+        self.selected: str | None = None
+        self.event_log = False
+        self.scroll = 0
+        self.colors = {}
+        self.screen.nodelay(True)
+        with suppress(curses.error):
+            curses.curs_set(0)
+        if curses.has_colors():
+            background = curses.COLOR_BLACK
+            try:
+                curses.use_default_colors()
+                background = -1
+            except curses.error:
+                pass
+            for index, (name, color) in enumerate(
+                [
+                    ("accent", curses.COLOR_CYAN),
+                    ("running", curses.COLOR_YELLOW),
+                    ("succeeded", curses.COLOR_GREEN),
+                    ("failed", curses.COLOR_RED),
+                ],
+                start=1,
+            ):
+                curses.init_pair(index, color, background)
+                self.colors[name] = curses.color_pair(index)
+
+    def refresh(self, state: dict, notice: str = "") -> int:
+        screen = self.screen
+        height, width = screen.getmaxyx()
+        key = screen.getch()
+        hosts = state["hosts"]
+        names = list(hosts)
+        active = next(
+            (name for name, entry in hosts.items() if entry["status"] == "running"),
+            None,
+        )
+        selected = (
+            self.selected
+            or active
+            or next(
+                (name for name in reversed(names) if hosts[name]["attempts"]), names[0]
+            )
+        )
+        selected_index = names.index(selected)
+        if key in (curses.KEY_UP, curses.KEY_DOWN):
+            offset = -1 if key == curses.KEY_UP else 1
+            selected_index = min(len(names) - 1, max(0, selected_index + offset))
+            self.selected = selected = names[selected_index]
+            self.event_log = False
+            self.scroll = 0
+        elif key == ord("f"):
+            self.selected = None
+            self.event_log = False
+            self.scroll = 0
+            if active:
+                selected, selected_index = active, names.index(active)
+        elif key == ord("\t"):
+            self.event_log = not self.event_log
+            self.scroll = 0
+
+        def put(
+            row: int, col: int, text: str, style: int = 0, limit: int | None = None
+        ) -> None:
+            available = width - col - 1
+            if limit is not None:
+                available = min(available, limit)
+            if available > 0 and row < height:
+                with suppress(curses.error):
+                    screen.addnstr(row, col, text, available, style)
+
+        screen.erase()
+        if height < 10 or width < 45:
+            put(0, 0, "Resize to at least 45 columns by 10 rows.")
+            screen.refresh()
+            return key
+
+        accent = self.colors.get("accent", 0) | curses.A_BOLD
+        counts = Counter(entry["status"] for entry in hosts.values())
+        mode = (
+            "WATCH"
+            if self.read_only
+            else ("EXECUTE" if state["confirm"] else "DRY RUN")
+        )
+        put(0, 0, f"Moonshot batch  |  {mode}  |  {state['script']}", accent)
+        completed = sum(counts[name] for name in FINISHED)
+        attention = sum(counts[name] for name in ("failed", "interrupted"))
+        bar_width = min(18, max(5, width // 8))
+        filled = completed * bar_width // len(names)
+        bar = "#" * filled + "-" * (bar_width - filled)
+        put(
+            1,
+            0,
+            f"[{bar}] {completed}/{len(names)} complete  {counts['queued']} queued  {attention} attention",
+        )
+        if active:
+            put(
+                2,
+                0,
+                f"Active  {active}  |  {elapsed(hosts[active]['started_at'])}",
+                self.colors.get("running", 0),
+            )
+        else:
+            put(2, 0, "No host running", curses.A_DIM)
+        put(
+            3,
+            0,
+            notice or self.directory.name,
+            curses.A_BOLD if notice else curses.A_DIM,
+        )
+
+        pane_width = min(37, width // 2)
+        body_rows = height - 7
+        first = max(0, min(selected_index - body_rows // 2, len(names) - body_rows))
+        put(5, 0, "Hosts", accent)
+        for row, name in enumerate(names[first : first + body_rows], start=6):
+            status = hosts[name]["status"]
+            shown_status = status.replace("_", " ")
+            if pane_width < 31:
+                name_label = name.removeprefix("t-linux64-")
+                if status == "bootstrap_started":
+                    shown_status = "bootstrap"
+            else:
+                name_label = name
+            tone = "failed" if status == "interrupted" else status
+            style = self.colors.get(tone, 0)
+            if name == selected and not self.event_log:
+                style |= curses.A_REVERSE
+            put(row, 0, f"{name_label}  {shown_status}", style, pane_width - 2)
+
+        log_name = "status.log" if self.event_log else hosts[selected]["log"]
+        put(
+            5,
+            pane_width,
+            f"{log_name}  [{'history' if self.scroll else 'tail'}]",
+            accent,
+        )
+        lines = log_tail(self.directory / log_name)
+        if key == curses.KEY_PPAGE:
+            self.scroll += body_rows
+        elif key == curses.KEY_NPAGE:
+            self.scroll -= body_rows
+        elif key == curses.KEY_END:
+            self.scroll = 0
+        self.scroll = max(0, min(self.scroll, len(lines) - body_rows))
+        line_end = len(lines) - self.scroll
+        for row, line in enumerate(
+            lines[max(0, line_end - body_rows) : line_end], start=6
+        ):
+            put(row, pane_width, line)
+        if not lines:
+            put(6, pane_width, "Waiting for output", curses.A_DIM)
+
+        browse = "↑↓ Host  f Follow  Tab Events  PgUp/PgDn Log"
+        controls = "q Close" if self.read_only else "Space Pause/resume  Ctrl-C Stop"
+        put(height - 1, 0, f"{controls}  |  {browse}", curses.A_REVERSE)
+        screen.refresh()
+        return key
+
+
+def watch_batch(screen: curses.window, directory: Path) -> int:
+    view = BatchView(screen, directory, read_only=True)
+    while True:
+        state = json.loads((directory / "status.json").read_text(encoding="utf-8"))
+        if view.refresh(state) == ord("q"):
+            return 0
+        time.sleep(0.15)

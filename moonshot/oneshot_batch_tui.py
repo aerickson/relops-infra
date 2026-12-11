@@ -2,6 +2,7 @@
 
 import curses
 import json
+import os
 import re
 import time
 from collections import Counter
@@ -12,6 +13,22 @@ from pathlib import Path
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 FINISHED = ("succeeded", "previewed", "bootstrap_started")
 LOG_WINDOW = 128 * 1024
+ATTEMPT_HEADER = re.compile(rb"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00 \$ ")
+STAGE_PREFIXES = {
+    b"Acquiring lock for chassis": "Waiting for chassis lock",
+    b"Reimaging chassis": "Reimaging",
+    b"Sleeping 14 minutes to allow host to finish OS installation": "OS install wait",
+    b"Sleeping 18 minutes to allow host to finish OS installation": "OS install wait",
+    b"OS install wait:": "OS install wait",
+    b"Checking SSH connectivity to host": "SSH readiness",
+    b"SKIP_CONVERGE is set; t-linux64-ms-": "SSH ready",
+    b"Delivering bootstrap script to host": "Delivering bootstrap",
+    b"Installing first-converge prerequisites": "Preparing bootstrap",
+    b"Staging Vault, pinned GitHub host keys, and standard bootstrap": "Preparing bootstrap",
+    b"Running bootstrap script on host": "Bootstrap",
+    b"Running private-branch Puppet bootstrap": "Bootstrap",
+    b"Success. Rebooting...": "Rebooting",
+}
 DASHBOARD_KEYS = {
     curses.KEY_UP,
     curses.KEY_DOWN,
@@ -25,9 +42,44 @@ DASHBOARD_KEYS = {
 }
 
 
-def elapsed(started_at: str) -> str:
-    seconds = (datetime.now(UTC) - datetime.fromisoformat(started_at)).total_seconds()
+def duration(seconds: float) -> str:
     return str(timedelta(seconds=max(0, int(seconds))))
+
+
+class ActiveLog:
+    def __init__(self, path: Path):
+        self.path = path
+        self.offset = 0
+        self.partial_line = b""
+        self.stage = "Preparing"
+
+    def read_progress(self) -> tuple[str, float | None]:
+        try:
+            with self.path.open("rb") as log:
+                info = os.fstat(log.fileno())
+                if info.st_size < self.offset:
+                    self.offset = 0
+                    self.partial_line = b""
+                    self.stage = "Preparing"
+                log.seek(self.offset)
+                data = log.read(LOG_WINDOW)
+                self.offset = log.tell()
+        except FileNotFoundError:
+            return "Preparing", None
+
+        # Only interpret complete lines. Keep a bounded prefix of any partial line.
+        *lines, partial = (self.partial_line + data).split(b"\n")
+        self.partial_line = partial[:1024]
+        for line in lines:
+            if ATTEMPT_HEADER.match(line):
+                self.stage = "Preparing"
+            else:
+                for prefix, stage in STAGE_PREFIXES.items():
+                    if line.startswith(prefix):
+                        self.stage = stage
+                        break
+        stage = "Reading log" if self.offset < info.st_size else self.stage
+        return stage, info.st_mtime if self.offset else None
 
 
 def log_tail(path: Path) -> list[str]:
@@ -72,6 +124,7 @@ class BatchView:
         self.selected: str | None = None
         self.event_log = False
         self.scroll = 0
+        self.active_log: ActiveLog | None = None
         self.colors = {}
         self.screen.nodelay(True)
         # Request mouse reports so the terminal does not turn wheel input into arrows.
@@ -169,16 +222,29 @@ class BatchView:
             f"[{bar}] {completed}/{len(names)} complete  {counts['queued']} queued  {attention} attention",
         )
         if active:
+            entry = hosts[active]
+            log_path = self.directory / entry["log"]
+            if self.active_log is None or self.active_log.path != log_path:
+                self.active_log = ActiveLog(log_path)
+            stage, modified = self.active_log.read_progress()
+            elapsed = datetime.now(UTC) - datetime.fromisoformat(entry["started_at"])
             put(
                 2,
                 0,
-                f"Active  {active}  |  {elapsed(hosts[active]['started_at'])}",
+                f"Active  {active}  |  {duration(elapsed.total_seconds())}",
                 self.colors.get("running", 0),
             )
+            output_age = (
+                f"Last output {duration(time.time() - modified)} ago"
+                if modified is not None
+                else "No output yet"
+            )
+            put(3, 0, f"{stage}  |  {output_age}")
         else:
+            self.active_log = None
             put(2, 0, "No host running", curses.A_DIM)
         put(
-            3,
+            4,
             0,
             notice or self.directory.name,
             curses.A_BOLD if notice else curses.A_DIM,

@@ -19,31 +19,19 @@ RONIN_PUPPET_REPO_PATH="$HOME/git/ronin_puppet"
 
 # functions
 
-# TODO: just use pv for spinner?
-#  e.g. `while true; do echo -n .; sleep 1; done | pv -s 10 -S -F '%t %p' > /dev/null`
-
-# v4 countdown function with spinner
 countdown() {
-    local total="$1"
-    local spin='-\|/'
-    local i=0
+    local remaining="$1"
+    local label="${2:-}"
+    local interval
 
-    for ((remaining=total; remaining>-1; remaining--)); do
-        for ((j=0; j<10; j++)); do
-            printf "\rWaiting $total seconds. $remaining seconds remaining... ${spin:$((j%4)):1}"
-            sleep 0.1
-        done
+    while (( remaining > 0 )); do
+        if [[ -n "$label" ]]; then
+            printf '%s: %dm %02ds remaining\n' "$label" "$((remaining / 60))" "$((remaining % 60))"
+        fi
+        interval=$((remaining < 30 ? remaining : 30))
+        sleep "$interval"
+        remaining=$((remaining - interval))
     done
-    echo ""
-}
-
-pv_countdown() {
-    local total="$1"
-    echo "Waiting $total seconds..."
-    # Disable pipefail for this function to avoid pv pipe issues
-    set +o pipefail
-    ( while true; do echo -n .; sleep 1; done ) | pv -s "$total" -S -F '%t %p' > /dev/null
-    set -o pipefail
 }
 
 run_remote_script() {
@@ -240,17 +228,6 @@ else
   echo ""
 fi
 
-# if pv is present use pv_countdown, else use countdown
-if command -v pv >/dev/null 2>&1; then
-  # echo "pv command found, using pv_countdown for waits."
-  countdown() {
-    local total="$1"
-    pv_countdown "$total"
-  }
-else
-  echo "pv command not found, using built-in countdown for waits."
-fi
-
 # Source the selected settings file so its bootstrap variables apply locally too.
 if [[ -n "$RONIN_SETTINGS_PATH" && -z "${SKIP_CONVERGE:-}" ]]; then
   echo "Sourcing ronin_settings file: $RONIN_SETTINGS_PATH"
@@ -324,10 +301,10 @@ else
   # 18.04 takes longer, so sleep 18 minutes; otherwise 14 minutes
   if [[ "$OS_VERSION" == "1804" ]]; then
     echo "Sleeping 18 minutes to allow host to finish OS installation (18.04 takes longer)..."
-    countdown 1080
+    countdown 1080 "OS install wait"
   else
     echo "Sleeping 14 minutes to allow host to finish OS installation..."
-    countdown 840
+    countdown 840 "OS install wait"
   fi
   echo "Sleep complete."
 fi

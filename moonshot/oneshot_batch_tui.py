@@ -39,6 +39,8 @@ DASHBOARD_KEYS = {
     ord("\t"),
     ord(" "),
     ord("q"),
+    ord("+"),
+    ord("-"),
 }
 
 
@@ -159,10 +161,10 @@ class BatchView:
         height, width = screen.getmaxyx()
         hosts = state["hosts"]
         names = list(hosts)
-        active = next(
-            (name for name, entry in hosts.items() if entry["status"] == "running"),
-            None,
-        )
+        running = [
+            name for name, entry in hosts.items() if entry["status"] == "running"
+        ]
+        active = running[0] if running else None
         selected = (
             self.selected
             or active
@@ -186,6 +188,8 @@ class BatchView:
         elif key == ord("\t"):
             self.event_log = not self.event_log
             self.scroll = 0
+        if selected in running:
+            active = selected
 
         def put(
             row: int, col: int, text: str, style: int = 0, limit: int | None = None
@@ -219,6 +223,7 @@ class BatchView:
         put(
             1,
             0,
+            f"{len(running)}/{state.get('concurrency', 1)} active  "
             f"[{bar}] {completed}/{len(names)} complete  {counts['queued']} queued  {attention} attention",
         )
         if active:
@@ -293,7 +298,9 @@ class BatchView:
             put(6, pane_width, "Waiting for output", curses.A_DIM)
 
         browse = "↑↓ Host  f Follow  Tab Events  PgUp/PgDn Log"
-        controls = "q Close" if self.read_only else "Space Pause/resume  Ctrl-C Stop"
+        controls = (
+            "q Close" if self.read_only else "Space Pause  +/- Slots  Ctrl-C Stop"
+        )
         put(height - 1, 0, f"{controls}  |  {browse}", curses.A_REVERSE)
         screen.refresh()
         return key

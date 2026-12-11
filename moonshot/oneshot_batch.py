@@ -12,8 +12,8 @@ import signal
 import subprocess
 import time
 from collections import Counter
-from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import mkdtemp
@@ -22,6 +22,7 @@ from moonshot_lib import hostname_to_cart
 from oneshot_batch_tui import BatchView, watch_batch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+MAX_CONCURRENCY = 4
 GENERIC = "oneshot_linux.sh"
 HARDENED = {"oneshot_hardened_1804_talos.sh", "oneshot_hardened_2404_talos.sh"}
 COMPLETED = {"succeeded", "previewed", "bootstrap_started"}
@@ -42,7 +43,13 @@ HOST_PATTERN = re.compile(
 )
 
 
-def host_commands(args: argparse.Namespace) -> dict[str, list[str]]:
+@dataclass(frozen=True)
+class HostCommand:
+    chassis: str
+    argv: list[str]
+
+
+def host_commands(args: argparse.Namespace) -> dict[str, HostCommand]:
     if args.script not in VARIANTS:
         raise ValueError("select a Moonshot oneshot script or use --resume")
     if args.script == GENERIC:
@@ -92,7 +99,7 @@ def host_commands(args: argparse.Namespace) -> dict[str, list[str]]:
                 command.append("--confirm")
         if args.ronin_settings:
             command.extend(["--ronin-settings", str(args.ronin_settings.resolve())])
-        commands[host] = command
+        commands[host] = HostCommand(chassis_fqdn, command)
     return commands
 
 
@@ -107,57 +114,66 @@ def save_state(directory: Path, state: dict) -> None:
 
 
 class BatchControl:
-    def __init__(self, *, paused: bool = False) -> None:
+    def __init__(self, *, paused: bool, concurrency: int) -> None:
         self.interrupts = 0
         self.paused = paused
+        self.concurrency = concurrency
 
     def interrupt(self, _signum, _frame) -> None:
         self.interrupts += 1
 
 
-def run_oneshot(
-    command: list[str],
-    log,
-    lock_fd: int,
-    confirm: bool,
-    control: BatchControl,
-    tick: Callable[[], None],
-) -> int:
-    # Give the worker its own process group so the first Ctrl-C only reaches the runner.
-    with subprocess.Popen(
+def kill_oneshot(process: subprocess.Popen) -> None:
+    if process.poll() is None:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+
+def start_oneshot(
+    command: list[str], log, lock_fd: int, confirm: bool
+) -> subprocess.Popen:
+    # The terminal's Ctrl-C reaches the runner while workers keep running.
+    process = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
         stdout=log,
         stderr=subprocess.STDOUT,
         pass_fds=(lock_fd,),
         start_new_session=True,
-    ) as process:
-        try:
-            if process.stdin is not None:
-                with suppress(BrokenPipeError), process.stdin:
-                    if confirm:
-                        process.stdin.write(b"y")
-            while process.poll() is None:
-                tick()
-                if control.interrupts >= 2:
-                    break
-                time.sleep(0.1)
-        finally:
-            if process.poll() is None:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-        return process.wait()
+    )
+    try:
+        if process.stdin is not None:
+            with suppress(BrokenPipeError), process.stdin:
+                if confirm:
+                    process.stdin.write(b"y")
+    except BaseException:
+        kill_oneshot(process)
+        process.wait()
+        raise
+    return process
 
 
 def run_batch(
-    commands, directory, args, state, lock_fd: int, control: BatchControl, screen=None
+    commands: dict[str, HostCommand],
+    directory: Path,
+    args: argparse.Namespace,
+    state: dict,
+    lock_fd: int,
+    control: BatchControl,
+    screen=None,
 ) -> tuple[int, str]:
     hosts = state["hosts"]
     eligible = {"queued"} | (INCOMPLETE if args.retry_incomplete else set())
     queue = [host for host in commands if hosts[host]["status"] in eligible]
+    total = len(queue)
+    active: dict[str, subprocess.Popen] = {}
+    forced: set[str] = set()
+    halt_for_failure = False
     view = BatchView(screen, directory) if screen is not None else None
     notice = "Paused. Press Space to start the queue." if control.paused else ""
     reported_interrupts = 0
+    state["concurrency"] = control.concurrency
+    save_state(directory, state)
     with (directory / "status.log").open("a", encoding="utf-8") as status:
 
         def log_event(message: str) -> None:
@@ -166,7 +182,7 @@ def run_batch(
             if view is None:
                 print(line, flush=True)
 
-        def tick(active: bool = False) -> None:
+        def tick() -> None:
             nonlocal notice, reported_interrupts
             if view is not None:
                 key = view.refresh(state, notice)
@@ -178,66 +194,30 @@ def run_batch(
                         else ""
                     )
                     log_event("Queue paused" if control.paused else "Queue resumed")
+                elif key in (ord("+"), ord("-")) and not control.interrupts:
+                    delta = 1 if key == ord("+") else -1
+                    limit = max(1, min(MAX_CONCURRENCY, control.concurrency + delta))
+                    if limit != control.concurrency:
+                        control.concurrency = state["concurrency"] = limit
+                        save_state(directory, state)
+                        log_event(f"Concurrency set to {limit}")
                 elif key == ord("q") and not control.interrupts:
                     control.interrupt(None, None)
             if control.interrupts > reported_interrupts:
                 if not active:
                     notice = "Exiting with queued hosts saved."
                 elif control.interrupts >= 2:
-                    notice = "Stopping the current oneshot now."
-                else:
+                    notice = "Stopping the active oneshots now."
+                elif len(active) == 1:
                     notice = "Exiting when the current oneshot finishes. Press Ctrl-C again to stop now."
+                else:
+                    notice = "Exiting when active oneshots finish. Press Ctrl-C again to stop now."
                 log_event(notice)
                 reported_interrupts = control.interrupts
 
-        mode = "execute" if args.confirm else "dry run"
-        log_event(f"{args.script} ({mode})")
-        log_event(f"Queue ({len(queue)}): {' '.join(queue)}")
-        if queue and control.paused:
-            log_event("Queue starts paused. Press Space to start.")
-
-        for index, host in enumerate(queue, start=1):
-            tick()
-            while control.paused and not control.interrupts:
-                time.sleep(0.1)
-                tick()
-            if control.interrupts:
-                break
-
-            command = commands[host]
-            entry = hosts[host]
-            log_path = directory / f"{host}.log"
-            with log_path.open("ab") as log:
-                if control.interrupts:
-                    break
-                entry.update(
-                    status="running",
-                    attempts=entry["attempts"] + 1,
-                    started_at=timestamp(),
-                    finished_at=None,
-                    exit_code=None,
-                )
-                save_state(directory, state)
-                log_event(f"START {index}/{len(queue)} {host} ({log_path.name})")
-                log.write(f"\n{entry['started_at']} $ {shlex.join(command)}\n".encode())
-                log.flush()
-                try:
-                    result = 0
-                    # The low-level script has no dry-run mode.
-                    if args.confirm or args.script != GENERIC:
-                        result = run_oneshot(
-                            command,
-                            log,
-                            lock_fd,
-                            args.confirm,
-                            control,
-                            lambda: tick(active=True),
-                        )
-                except OSError as error:
-                    log.write(f"{error}\n".encode())
-                    result = 1
-
-            if control.interrupts >= 2 and result == -signal.SIGKILL:
+        def finish_host(host: str, result: int) -> None:
+            nonlocal halt_for_failure
+            if host in forced and result == -signal.SIGKILL:
                 outcome = "interrupted"
             elif result != 0:
                 outcome = "failed"
@@ -247,11 +227,86 @@ def run_batch(
                 outcome = "bootstrap_started"
             else:
                 outcome = "succeeded"
-            entry.update(status=outcome, finished_at=timestamp(), exit_code=result)
+            hosts[host].update(
+                status=outcome, finished_at=timestamp(), exit_code=result
+            )
             save_state(directory, state)
             log_event(f"{outcome.upper()} {host} (exit {result})")
-            if control.interrupts or (result and not args.keep_going):
-                break
+            if result and not args.keep_going:
+                halt_for_failure = True
+
+        def launch_host(host: str) -> None:
+            command = commands[host].argv
+            entry = hosts[host]
+            log_path = directory / f"{host}.log"
+            with log_path.open("ab") as log:
+                entry.update(
+                    status="running",
+                    attempts=entry["attempts"] + 1,
+                    started_at=timestamp(),
+                    finished_at=None,
+                    exit_code=None,
+                )
+                save_state(directory, state)
+                log_event(
+                    f"START {total - len(queue)}/{total} {host} ({log_path.name})"
+                )
+                log.write(f"\n{entry['started_at']} $ {shlex.join(command)}\n".encode())
+                log.flush()
+                # The low-level script has no dry-run mode.
+                if not args.confirm and args.script == GENERIC:
+                    finish_host(host, 0)
+                    return
+                try:
+                    active[host] = start_oneshot(command, log, lock_fd, args.confirm)
+                except OSError as error:
+                    log.write(f"{error}\n".encode())
+                    finish_host(host, 1)
+
+        mode = "execute" if args.confirm else "dry run"
+        log_event(f"{args.script} ({mode})")
+        log_event(f"Queue ({total}): {' '.join(queue)}")
+        if queue and control.paused:
+            log_event("Queue starts paused. Press Space to start.")
+
+        try:
+            while queue or active:
+                tick()
+                if control.interrupts >= 2:
+                    for host, process in active.items():
+                        if host not in forced and process.poll() is None:
+                            forced.add(host)
+                            kill_oneshot(process)
+                for host, process in list(active.items()):
+                    result = process.poll()
+                    if result is not None:
+                        del active[host]
+                        finish_host(host, result)
+
+                if not active and (halt_for_failure or control.interrupts):
+                    break
+
+                while (
+                    queue
+                    and len(active) < control.concurrency
+                    and not (control.paused or halt_for_failure or control.interrupts)
+                ):
+                    busy = {commands[host].chassis for host in active}
+                    host = next(
+                        (host for host in queue if commands[host].chassis not in busy),
+                        None,
+                    )
+                    if host is None:
+                        break
+                    queue.remove(host)
+                    launch_host(host)
+                if active or queue:
+                    time.sleep(0.1)
+        finally:
+            for process in active.values():
+                kill_oneshot(process)
+            for process in active.values():
+                process.wait()
 
         counts = Counter(entry["status"] for entry in hosts.values())
         summary = "Batch status: " + ", ".join(f"{n} {s}" for s, n in counts.items())
@@ -260,7 +315,7 @@ def run_batch(
 
 
 def run_locked(
-    directory: Path, args: argparse.Namespace, commands: dict[str, list[str]]
+    directory: Path, args: argparse.Namespace, commands: dict[str, HostCommand]
 ) -> int:
     with (directory / ".batch.lock").open("a") as lock:
         try:
@@ -304,7 +359,9 @@ def run_locked(
             }
             save_state(directory, state)
         print(f"Batch logs: {directory}", flush=True)
-        control = BatchControl(paused=args.tui and not args.start_immediately)
+        control = BatchControl(
+            paused=args.tui and not args.start_immediately, concurrency=args.jobs or 1
+        )
         previous_handler = signal.signal(signal.SIGINT, control.interrupt)
         try:
             if args.tui:
@@ -376,6 +433,13 @@ def main() -> int:
         action="store_true",
         help="start the dashboard queue without waiting for Space",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        choices=range(1, MAX_CONCURRENCY + 1),
+        metavar="N",
+        help="initial concurrency (1–4, default: 1)",
+    )
     args = parser.parse_intermixed_args()
 
     interactive = (
@@ -392,6 +456,7 @@ def main() -> int:
             or args.hosts_file
             or args.confirm
             or args.start_immediately
+            or args.jobs is not None
         ):
             parser.error("--watch takes only a batch directory")
         try:

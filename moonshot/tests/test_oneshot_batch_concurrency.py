@@ -1,0 +1,144 @@
+"""Exercise concurrency controls with local stand-ins for the oneshots."""
+
+import curses
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import pexpect
+import pytest
+
+SOURCE = Path(__file__).resolve().parents[1]
+WRAPPER = "oneshot_2404_wayland_talos.sh"
+HOSTS = ["056", "057", "091", "136", "181", "226"]
+
+
+@pytest.fixture
+def batch_runner(tmp_path):
+    for name in ("oneshot_batch.py", "oneshot_batch_tui.py", "moonshot_lib.py"):
+        shutil.copy2(SOURCE / name, tmp_path)
+    wrapper = tmp_path / WRAPPER
+    wrapper.write_text(
+        """#!/bin/bash
+read -rn1 answer && [[ "$answer" == y && "$2" == --confirm ]] || exit 91
+while [[ ! -f "release-$1" ]]; do sleep .05; done
+[[ ! -f "fail-$1" ]]
+""",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+
+    yield tmp_path
+    release(tmp_path, *HOSTS)
+
+
+def test_dashboard_caps_parallelism_and_drains_slots_when_lowered(batch_runner):
+    term = "xterm"
+    try:
+        curses.setupterm(term)
+    except curses.error:
+        pytest.skip(f"{term} terminfo is unavailable")
+
+    tmp_path = batch_runner
+    with pexpect.spawn(
+        sys.executable,
+        ["oneshot_batch.py", WRAPPER, *HOSTS, "--confirm"],
+        cwd=str(tmp_path),
+        env=dict(os.environ, TERM=term),
+        encoding="utf-8",
+        dimensions=(24, 110),
+        timeout=5,
+    ) as dashboard:
+        try:
+            dashboard.expect_exact("Paused. Press Space to start the queue.")
+            (batch,) = (tmp_path / "logs").iterdir()
+            wait_for(batch, 1, queued=HOSTS)
+            dashboard.send("+++++")
+            wait_for(batch, 4, queued=HOSTS)
+            dashboard.send(" ")
+            initial = ["056", "091", "136", "181"]
+            wait_for(batch, 4, running=initial, queued=["057", "226"])
+
+            dashboard.send("---")
+            wait_for(batch, 1, running=initial, queued=["057", "226"])
+            release(tmp_path, "056")
+            wait_for(
+                batch, 1, running=initial[1:], queued=["057", "226"], succeeded=["056"]
+            )
+            release(tmp_path, *initial[1:])
+            wait_for(batch, 1, running=["057"], queued=["226"], succeeded=initial)
+
+            dashboard.send("+")
+            wait_for(batch, 2, running=["057", "226"], succeeded=initial)
+            dashboard.sendcontrol("c")
+            dashboard.expect_exact("Exiting when active oneshots finish.")
+            wait_for(batch, 2, running=["057", "226"])
+            dashboard.sendcontrol("c")
+            dashboard.expect(pexpect.EOF)
+            dashboard.close()
+            assert dashboard.exitstatus == 130
+            wait_for(batch, 2, interrupted=["057", "226"], succeeded=initial)
+        finally:
+            release(tmp_path, *HOSTS)
+
+
+def test_failure_stops_launches_and_lets_other_hosts_finish(batch_runner):
+    tmp_path = batch_runner
+    with pexpect.spawn(
+        sys.executable,
+        ["oneshot_batch.py", WRAPPER, *HOSTS, "--confirm", "--no-tui", "--jobs", "2"],
+        cwd=str(tmp_path),
+        encoding="utf-8",
+        timeout=5,
+    ) as dashboard:
+        dashboard.expect_exact("Batch logs: ")
+        (batch,) = (tmp_path / "logs").iterdir()
+        wait_for(batch, 2, running=["056", "091"], queued=["057", "136", "181", "226"])
+
+        (tmp_path / "fail-t-linux64-ms-056").touch()
+        release(tmp_path, "056")
+        wait_for(
+            batch,
+            2,
+            failed=["056"],
+            running=["091"],
+            queued=["057", "136", "181", "226"],
+        )
+
+        release(tmp_path, "091")
+        dashboard.expect(pexpect.EOF)
+        dashboard.close()
+        assert dashboard.exitstatus == 1
+        wait_for(
+            batch,
+            2,
+            failed=["056"],
+            succeeded=["091"],
+            queued=["057", "136", "181", "226"],
+        )
+
+
+def release(directory, *worker_numbers):
+    for worker in worker_numbers:
+        (directory / f"release-t-linux64-ms-{worker}").touch()
+
+
+def wait_for(batch, concurrency, **expected):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        state = json.loads((batch / "status.json").read_text(encoding="utf-8"))
+        groups = {
+            status: [
+                host.removeprefix("t-linux64-ms-")
+                for host, entry in state["hosts"].items()
+                if entry["status"] == status
+            ]
+            for status in expected
+        }
+        if state.get("concurrency") == concurrency and groups == expected:
+            return
+        time.sleep(0.02)
+    pytest.fail(f"Expected {concurrency} slots and {expected}, got {state}")

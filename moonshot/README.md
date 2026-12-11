@@ -146,9 +146,9 @@ Interactive wrapper: prompts for ILO and kickstart passwords, then calls `reimag
 - `flock` - Serializing reimage operations
 - `ssh` / `nc` - Remote host access and connectivity checks
 
-### Sequential batches
+### Oneshot batches
 
-Use `oneshot_batch.py` to run the same oneshot on a list of hosts, in order.
+Use `oneshot_batch.py` to run the same oneshot on a list of hosts.
 Supply worker numbers, short names, or FQDNs on the command line or in a
 `--hosts-file` with whitespace-separated entries and optional `#` comments.
 Repeated hosts run once, at their first position in the list.
@@ -171,22 +171,30 @@ New and resumed dashboard queues open paused. Press Space to start, or pass
 (`--no-tui`, also the default when redirected) starts immediately.
 Use ↑/↓ to select a host, `f` to follow the active host, Tab for batch events,
 and Page Up/Down to browse recent output. The dashboard ignores mouse-wheel
-input. Once started, Space pauses the queue after the current host finishes.
+input. Once started, Space pauses new launches while active hosts finish.
 Press Space again to resume the queue.
+
+Batches start with one slot by default. Press `+` or `-` to adjust the
+limit live, or pass `--jobs N` to set the initial limit in either interface.
+The range is one to four. Lowering the limit lets active hosts finish.
+Only one host per chassis runs at a time within the batch. With multiple
+slots, the runner can start a later host when an earlier one is waiting for
+its chassis.
 
 During the OS install wait, the oneshot writes a countdown line every 30
 seconds to the host log.
 
-In either interface, press Ctrl-C once to finish the active oneshot and exit
-before starting the next host. Press Ctrl-C again to terminate the active
-local process group immediately. An imaging or bootstrap step already launched
+In either interface, press Ctrl-C once to finish the active oneshots and
+exit before starting another host. Press Ctrl-C again to terminate the active
+local process groups immediately. An imaging or bootstrap step already launched
 on the host can continue, so inspect that host before retrying it. In the TUI,
 `q` also requests a graceful exit.
 
 Each batch has its own timestamped directory under `logs/`. Its `status.json`
 tracks each host's state, attempt count, timestamps, and exit code. The
 `status.log` records events, and each host log captures the command and output
-from every attempt. The batch stops at the first failure by default. Use
+from every attempt. The batch stops starting hosts at the first failure by
+default and lets active oneshots finish. Use
 `--keep-going` to process the remaining hosts and return a nonzero status if
 any host fails.
 

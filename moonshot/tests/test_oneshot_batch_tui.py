@@ -1,7 +1,14 @@
 """Keep keyboard controls responsive in the presence of mouse reports."""
 
 import curses
+import json
+import os
+import sys
+from pathlib import Path
 from unittest.mock import Mock
+
+import pexpect
+import pytest
 
 from oneshot_batch_tui import LOG_WINDOW, ActiveLog, read_dashboard_key
 
@@ -63,3 +70,42 @@ def test_active_log_resets_stage_for_retry_and_waits_for_complete_marker(tmp_pat
     with path.open("ab") as log:
         log.write(b" wait: 14m 00s remaining\n")
     assert progress.read_progress()[0] == "OS install wait"
+
+
+def test_interactive_batch_waits_for_space_before_starting(tmp_path):
+    term = "xterm"
+    try:
+        curses.setupterm(term)
+    except curses.error:
+        pytest.skip(f"{term} terminfo is unavailable")
+
+    script = Path(__file__).resolve().parents[1] / "oneshot_batch.py"
+    arguments = [
+        str(script),
+        "oneshot_linux.sh",
+        "056",
+        "--role",
+        "gecko_t_linux_talos",
+        "--os-version",
+        "2404",
+        "--log-dir",
+        str(tmp_path),
+    ]
+    with pexpect.spawn(
+        sys.executable,
+        arguments,
+        env=dict(os.environ, TERM=term),
+        encoding="utf-8",
+        dimensions=(24, 100),
+        timeout=5,
+    ) as dashboard:
+        dashboard.expect_exact("Paused. Press Space to start the queue.")
+        (batch,) = tmp_path.iterdir()
+        status_file = batch / "status.json"
+        host = "t-linux64-ms-056"
+        assert json.loads(status_file.read_text())["hosts"][host]["status"] == "queued"
+        assert not (batch / f"{host}.log").exists()
+        dashboard.send(" ")
+        dashboard.expect(pexpect.EOF)
+
+    assert json.loads(status_file.read_text())["hosts"][host]["status"] == "previewed"

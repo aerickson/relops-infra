@@ -107,9 +107,9 @@ def save_state(directory: Path, state: dict) -> None:
 
 
 class BatchControl:
-    def __init__(self) -> None:
+    def __init__(self, *, paused: bool = False) -> None:
         self.interrupts = 0
-        self.paused = False
+        self.paused = paused
 
     def interrupt(self, _signum, _frame) -> None:
         self.interrupts += 1
@@ -156,7 +156,7 @@ def run_batch(
     eligible = {"queued"} | (INCOMPLETE if args.retry_incomplete else set())
     queue = [host for host in commands if hosts[host]["status"] in eligible]
     view = BatchView(screen, directory) if screen is not None else None
-    notice = ""
+    notice = "Paused. Press Space to start the queue." if control.paused else ""
     reported_interrupts = 0
     with (directory / "status.log").open("a", encoding="utf-8") as status:
 
@@ -166,7 +166,7 @@ def run_batch(
             if view is None:
                 print(line, flush=True)
 
-        def tick() -> None:
+        def tick(active: bool = False) -> None:
             nonlocal notice, reported_interrupts
             if view is not None:
                 key = view.refresh(state, notice)
@@ -181,15 +181,20 @@ def run_batch(
                 elif key == ord("q") and not control.interrupts:
                     control.interrupt(None, None)
             if control.interrupts > reported_interrupts:
-                notice = "Exiting when the current oneshot finishes. Press Ctrl-C again to stop now."
-                if control.interrupts >= 2:
+                if not active:
+                    notice = "Exiting with queued hosts saved."
+                elif control.interrupts >= 2:
                     notice = "Stopping the current oneshot now."
+                else:
+                    notice = "Exiting when the current oneshot finishes. Press Ctrl-C again to stop now."
                 log_event(notice)
                 reported_interrupts = control.interrupts
 
         mode = "execute" if args.confirm else "dry run"
         log_event(f"{args.script} ({mode})")
         log_event(f"Queue ({len(queue)}): {' '.join(queue)}")
+        if queue and control.paused:
+            log_event("Queue starts paused. Press Space to start.")
 
         for index, host in enumerate(queue, start=1):
             tick()
@@ -221,7 +226,12 @@ def run_batch(
                     # The low-level script has no dry-run mode.
                     if args.confirm or args.script != GENERIC:
                         result = run_oneshot(
-                            command, log, lock_fd, args.confirm, control, tick
+                            command,
+                            log,
+                            lock_fd,
+                            args.confirm,
+                            control,
+                            lambda: tick(active=True),
                         )
                 except OSError as error:
                     log.write(f"{error}\n".encode())
@@ -294,7 +304,7 @@ def run_locked(
             }
             save_state(directory, state)
         print(f"Batch logs: {directory}", flush=True)
-        control = BatchControl()
+        control = BatchControl(paused=args.tui and not args.start_immediately)
         previous_handler = signal.signal(signal.SIGINT, control.interrupt)
         try:
             if args.tui:
@@ -361,6 +371,11 @@ def main() -> int:
     parser.add_argument(
         "--watch", type=Path, help="view an existing batch without controlling it"
     )
+    parser.add_argument(
+        "--start-immediately",
+        action="store_true",
+        help="start the dashboard queue without waiting for Space",
+    )
     args = parser.parse_intermixed_args()
 
     interactive = (
@@ -376,6 +391,7 @@ def main() -> int:
             or args.hosts
             or args.hosts_file
             or args.confirm
+            or args.start_immediately
         ):
             parser.error("--watch takes only a batch directory")
         try:

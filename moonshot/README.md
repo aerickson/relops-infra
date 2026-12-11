@@ -166,12 +166,13 @@ uv run oneshot_batch.py oneshot_linux.sh 056 057 --role gecko_t_linux_2404_talos
 
 Interactive terminals open the dashboard with live queue counts, the active
 host's stage and elapsed time, time since its last log output, and host logs.
-Use `--no-tui` for plain output, which is also
-the default when output is redirected.
+New and resumed dashboard queues open paused. Press Space to start, or pass
+`--start-immediately` to start when the dashboard opens. Plain output
+(`--no-tui`, also the default when redirected) starts immediately.
 Use ↑/↓ to select a host, `f` to follow the active host, Tab for batch events,
 and Page Up/Down to browse recent output. The dashboard ignores mouse-wheel
-input. Space pauses the queue after the current host finishes. Press Space
-again to resume the queue.
+input. Once started, Space pauses the queue after the current host finishes.
+Press Space again to resume the queue.
 
 During the OS install wait, the oneshot writes a countdown line every 30
 seconds to the host log.

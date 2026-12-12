@@ -177,9 +177,10 @@ Press Space again to resume the queue.
 Batches start with one slot by default. Press `+` or `-` to adjust the
 limit live, or pass `--jobs N` to set the initial limit in either interface.
 The range is one to four. Lowering the limit lets active hosts finish.
-Only one host per chassis runs at a time within the batch. With multiple
-slots, the runner can start a later host when an earlier one is waiting for
-its chassis.
+The dashboard's status line shows active oneshots over the configured limit.
+With multiple slots, the runner prefers hosts on chassis with fewer active
+oneshots. Multiple hosts can share a chassis, and the oneshot's chassis lock
+serializes their reimage steps.
 
 During the OS install wait, the oneshot writes a countdown line every 30
 seconds to the host log.

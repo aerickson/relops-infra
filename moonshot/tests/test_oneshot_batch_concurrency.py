@@ -121,6 +121,28 @@ def test_failure_stops_launches_and_lets_other_hosts_finish(batch_runner):
         )
 
 
+def test_four_slots_fill_from_three_chassis_with_idle_chassis_first(batch_runner):
+    hosts = ["056", "057", "091", "136"]
+    with pexpect.spawn(
+        sys.executable,
+        ["oneshot_batch.py", WRAPPER, *hosts, "--confirm", "--no-tui", "--jobs", "4"],
+        cwd=str(batch_runner),
+        encoding="utf-8",
+        timeout=5,
+    ) as dashboard:
+        dashboard.expect_exact("Batch logs: ")
+        (batch,) = (batch_runner / "logs").iterdir()
+        wait_for(batch, 4, running=hosts)
+        for index, host in enumerate(["056", "091", "136", "057"], start=1):
+            dashboard.expect_exact(f"START {index}/4 t-linux64-ms-{host} ")
+
+        release(batch_runner, *hosts)
+        dashboard.expect(pexpect.EOF)
+        dashboard.close()
+        assert dashboard.exitstatus == 0
+        wait_for(batch, 4, succeeded=hosts)
+
+
 def release(directory, *worker_numbers):
     for worker in worker_numbers:
         (directory / f"release-t-linux64-ms-{worker}").touch()

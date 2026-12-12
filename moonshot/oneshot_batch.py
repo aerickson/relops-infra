@@ -291,13 +291,12 @@ def run_batch(
                     and len(active) < control.concurrency
                     and not (control.paused or halt_for_failure or control.interrupts)
                 ):
-                    busy = {commands[host].chassis for host in active}
-                    host = next(
-                        (host for host in queue if commands[host].chassis not in busy),
-                        None,
+                    chassis_load = Counter(commands[host].chassis for host in active)
+                    # Prefer an idle chassis and break ties in the original queue order.
+                    # Each oneshot acquires the chassis lock during reimaging.
+                    host = min(
+                        queue, key=lambda host: chassis_load[commands[host].chassis]
                     )
-                    if host is None:
-                        break
                     queue.remove(host)
                     launch_host(host)
                 if active or queue:

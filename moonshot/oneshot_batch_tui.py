@@ -6,6 +6,7 @@ import os
 import re
 import time
 from collections import Counter
+from collections.abc import Collection
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,6 +40,7 @@ DASHBOARD_KEYS = {
     ord("\t"),
     ord(" "),
     ord("q"),
+    ord("R"),
     ord("+"),
     ord("-"),
 }
@@ -124,6 +126,7 @@ class BatchView:
         self.directory = directory
         self.read_only = read_only
         self.selected: str | None = None
+        self.focused_host: str | None = None
         self.event_log = False
         self.scroll = 0
         self.active_log: ActiveLog | None = None
@@ -155,7 +158,9 @@ class BatchView:
                 curses.init_pair(index, color, background)
                 self.colors[name] = curses.color_pair(index)
 
-    def refresh(self, state: dict, notice: str = "") -> int:
+    def refresh(
+        self, state: dict, notice: str = "", retry_hosts: Collection[str] = ()
+    ) -> int:
         screen = self.screen
         key = read_dashboard_key(screen)
         height, width = screen.getmaxyx()
@@ -190,6 +195,7 @@ class BatchView:
             self.scroll = 0
         if selected in running:
             active = selected
+        self.focused_host = None if self.event_log else selected
 
         def put(
             row: int, col: int, text: str, style: int = 0, limit: int | None = None
@@ -216,7 +222,9 @@ class BatchView:
         )
         put(0, 0, f"Moonshot batch  |  {mode}  |  {state['script']}", accent)
         completed = sum(counts[name] for name in FINISHED)
-        attention = sum(counts[name] for name in ("failed", "interrupted"))
+        attention = sum(counts[name] for name in ("failed", "interrupted")) - len(
+            retry_hosts
+        )
         bar_width = min(18, max(5, width // 8))
         filled = completed * bar_width // len(names)
         bar = "#" * filled + "-" * (bar_width - filled)
@@ -224,7 +232,7 @@ class BatchView:
             1,
             0,
             f"{len(running)}/{state.get('concurrency', 1)} active  "
-            f"[{bar}] {completed}/{len(names)} complete  {counts['queued']} queued  {attention} attention",
+            f"[{bar}] {completed}/{len(names)} complete  {counts['queued'] + len(retry_hosts)} queued  {attention} attention",
         )
         if active:
             entry = hosts[active]
@@ -268,6 +276,8 @@ class BatchView:
                     shown_status = "bootstrap"
             else:
                 name_label = name
+            if name in retry_hosts:
+                shown_status = "retry queued"
             tone = "failed" if status == "interrupted" else status
             style = self.colors.get(tone, 0)
             if name == selected and not self.event_log:
@@ -299,7 +309,9 @@ class BatchView:
 
         browse = "↑↓ Host  f Follow  Tab Events  PgUp/PgDn Log"
         controls = (
-            "q Close" if self.read_only else "Space Pause  +/- Slots  Ctrl-C Stop"
+            "q Close"
+            if self.read_only
+            else "Space Pause  R Retry  +/- Slots  Ctrl-C Stop"
         )
         put(height - 1, 0, f"{controls}  |  {browse}", curses.A_REVERSE)
         screen.refresh()

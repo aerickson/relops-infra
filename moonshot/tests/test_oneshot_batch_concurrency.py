@@ -143,6 +143,103 @@ def test_four_slots_fill_from_three_chassis_with_idle_chassis_first(batch_runner
         wait_for(batch, 4, succeeded=hosts)
 
 
+def test_dashboard_queues_and_cancels_individual_retry_after_failure(batch_runner):
+    term = "xterm"
+    try:
+        curses.setupterm(term)
+    except curses.error:
+        pytest.skip(f"{term} terminfo is unavailable")
+
+    with pexpect.spawn(
+        sys.executable,
+        ["oneshot_batch.py", WRAPPER, "056", "057", "--confirm"],
+        cwd=str(batch_runner),
+        env=dict(os.environ, TERM=term),
+        encoding="utf-8",
+        dimensions=(24, 120),
+        timeout=5,
+    ) as dashboard:
+        dashboard.expect_exact("Paused. Press Space to start the queue.")
+        (batch,) = (batch_runner / "logs").iterdir()
+        dashboard.send(" ")
+        wait_for(batch, 1, running=["056"], queued=["057"])
+
+        fail_file = batch_runner / "fail-t-linux64-ms-056"
+        fail_file.touch()
+        release(batch_runner, "056")
+        dashboard.expect_exact("t-linux64-ms-056 failed.")
+        dashboard.send("R")
+        dashboard.expect_exact("Retry queued for t-linux64-ms-056.")
+        dashboard.send("R")
+        dashboard.expect_exact("canceled for t-linux64-ms-056.")
+        wait_for(batch, 1, failed=["056"], queued=["057"])
+
+        dashboard.send("R")
+        dashboard.expect_exact("queued for t-linux64-ms-056.")
+        fail_file.unlink()
+        dashboard.send(" ")
+        wait_for(batch, 1, succeeded=["056"], running=["057"])
+        release(batch_runner, "057")
+        dashboard.expect(pexpect.EOF)
+        dashboard.close()
+        assert dashboard.exitstatus == 0
+        status = json.loads((batch / "status.json").read_text())
+        assert status["hosts"]["t-linux64-ms-056"]["attempts"] == 2
+        assert status["hosts"]["t-linux64-ms-057"]["attempts"] == 1
+
+
+def test_dashboard_retries_only_selected_interrupted_host(batch_runner):
+    term = "xterm"
+    try:
+        curses.setupterm(term)
+    except curses.error:
+        pytest.skip(f"{term} terminfo is unavailable")
+
+    batch = batch_runner / "logs" / "oneshot-batch-test"
+    batch.mkdir(parents=True)
+    hosts = {
+        f"t-linux64-ms-{number}": {
+            "status": "interrupted",
+            "attempts": 1,
+            "log": f"t-linux64-ms-{number}.log",
+        }
+        for number in ("056", "057")
+    }
+    state = {
+        "script": WRAPPER,
+        "confirm": True,
+        "role": None,
+        "os_version": None,
+        "ronin_settings": None,
+        "hosts": hosts,
+    }
+    status_file = batch / "status.json"
+    status_file.write_text(json.dumps(state), encoding="utf-8")
+    with pexpect.spawn(
+        sys.executable,
+        ["oneshot_batch.py", "--resume", str(batch), "--confirm"],
+        cwd=str(batch_runner),
+        env=dict(os.environ, TERM=term),
+        encoding="utf-8",
+        dimensions=(24, 120),
+        timeout=5,
+    ) as dashboard:
+        dashboard.expect_exact("Select a failed or interrupted host.")
+        dashboard.send("\x1bOAR")  # Up selects 056 from the default host, 057.
+        dashboard.expect_exact("Retry queued for t-linux64-ms-056.")
+        wait_for(batch, 1, interrupted=["056", "057"])
+        release(batch_runner, "056")
+        dashboard.send(" ")
+        wait_for(batch, 1, succeeded=["056"], interrupted=["057"])
+        dashboard.send("q")
+        dashboard.expect(pexpect.EOF)
+        dashboard.close()
+        assert dashboard.exitstatus == 130
+        saved = json.loads(status_file.read_text(encoding="utf-8"))
+        assert saved["hosts"]["t-linux64-ms-056"]["attempts"] == 2
+        assert saved["hosts"]["t-linux64-ms-057"]["attempts"] == 1
+
+
 def release(directory, *worker_numbers):
     for worker in worker_numbers:
         (directory / f"release-t-linux64-ms-{worker}").touch()

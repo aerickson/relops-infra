@@ -26,7 +26,7 @@ MAX_CONCURRENCY = 4
 GENERIC = "oneshot_linux.sh"
 HARDENED = {"oneshot_hardened_1804_talos.sh", "oneshot_hardened_2404_talos.sh"}
 COMPLETED = {"succeeded", "previewed", "bootstrap_started"}
-INCOMPLETE = {"failed", "interrupted", "running"}
+RETRYABLE = {"failed", "interrupted"}
 VARIANTS = sorted(
     HARDENED
     | {
@@ -222,14 +222,20 @@ def run_batch(
     screen=None,
 ) -> tuple[int, str]:
     hosts = state["hosts"]
-    eligible = {"queued"} | (INCOMPLETE if args.retry_incomplete else set())
+    stale = [host for host, entry in hosts.items() if entry["status"] == "running"]
+    for host in stale:
+        hosts[host]["status"] = "interrupted"
+    eligible = {"queued"} | (RETRYABLE if args.retry_incomplete else set())
     queue = [host for host in commands if hosts[host]["status"] in eligible]
     total = len(queue)
     active: dict[str, subprocess.Popen] = {}
     forced: set[str] = set()
+    armed_retries: set[str] = set()
     halt_for_failure = False
     view = BatchView(screen, directory) if screen is not None else None
-    notice = "Paused. Press Space to start the queue." if control.paused else ""
+    notice = (
+        "Paused. Press Space to start the queue." if control.paused and queue else ""
+    )
     reported_interrupts = 0
     state["concurrency"] = control.concurrency
     save_state(directory, state)
@@ -244,7 +250,7 @@ def run_batch(
         def tick() -> None:
             nonlocal notice, reported_interrupts
             if view is not None:
-                key = view.refresh(state, notice)
+                key = view.refresh(state, notice, armed_retries)
                 if key == ord(" ") and not control.interrupts:
                     control.paused = not control.paused
                     notice = (
@@ -262,6 +268,8 @@ def run_batch(
                         log_event(f"Concurrency set to {limit}")
                 elif key == ord("q") and not control.interrupts:
                     control.interrupt(None, None)
+                elif key == ord("R") and not control.interrupts:
+                    change_retry(view.focused_host)
             if control.interrupts > reported_interrupts:
                 if not active:
                     notice = "Exiting with queued hosts saved."
@@ -274,8 +282,28 @@ def run_batch(
                 log_event(notice)
                 reported_interrupts = control.interrupts
 
+        def change_retry(host: str | None) -> None:
+            nonlocal notice, total
+            if host is None or hosts[host]["status"] not in RETRYABLE:
+                notice = "Select a failed or interrupted host to retry."
+            elif host in armed_retries:
+                armed_retries.remove(host)
+                queue.remove(host)
+                total -= 1
+                notice = f"Retry canceled for {host}."
+                log_event(notice)
+            elif host in queue:
+                notice = f"{host} is already queued for retry."
+            else:
+                queue.insert(0, host)
+                armed_retries.add(host)
+                total += 1
+                control.paused = True
+                notice = f"Retry queued for {host}. Space reruns the oneshot from the beginning."
+                log_event(notice)
+
         def finish_host(host: str, result: int) -> None:
-            nonlocal halt_for_failure
+            nonlocal halt_for_failure, notice
             if host in forced and result == -signal.SIGKILL:
                 outcome = "interrupted"
             elif result != 0:
@@ -291,8 +319,13 @@ def run_batch(
             )
             save_state(directory, state)
             log_event(f"{outcome.upper()} {host} (exit {result})")
-            if result and not args.keep_going:
-                halt_for_failure = True
+            if result and not args.keep_going and not control.interrupts:
+                if view is None:
+                    halt_for_failure = True
+                else:
+                    control.paused = True
+                    notice = f"{host} failed. Press R on the host to retry or Space to continue."
+                    log_event(f"Queue paused after failure on {host}")
 
         def launch_host(host: str) -> None:
             command = commands[host].argv
@@ -324,12 +357,25 @@ def run_batch(
 
         mode = "execute" if args.confirm else "dry run"
         log_event(f"{args.script} ({mode})")
+        for host in stale:
+            log_event(
+                f"Previous attempt on {host} ended before recording a result; marked interrupted."
+            )
         log_event(f"Queue ({total}): {' '.join(queue)}")
         if queue and control.paused:
             log_event("Queue starts paused. Press Space to start.")
 
         try:
-            while queue or active:
+            while (
+                queue
+                or active
+                or (
+                    view is not None
+                    and any(entry["status"] in RETRYABLE for entry in hosts.values())
+                )
+            ):
+                if not queue and not active and not notice:
+                    notice = "Select a failed or interrupted host. R queues a retry, q exits."
                 tick()
                 if control.interrupts >= 2:
                     for host, process in active.items():
@@ -357,9 +403,9 @@ def run_batch(
                         queue, key=lambda host: chassis_load[commands[host].chassis]
                     )
                     queue.remove(host)
+                    armed_retries.discard(host)
                     launch_host(host)
-                if active or queue:
-                    time.sleep(0.1)
+                time.sleep(0.1)
         finally:
             for process in active.values():
                 kill_oneshot(process)

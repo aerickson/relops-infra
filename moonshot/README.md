@@ -199,6 +199,11 @@ default and lets active oneshots finish. Use
 `--keep-going` to process the remaining hosts and return a nonzero status if
 any host fails.
 
+Each launch prints a copyable resume command. If a confirmed launch matches
+the script, role, OS, settings-file path, and host set of an earlier batch
+with saved progress, it stops and prints the existing batch's path.
+Add `--new-batch` when you intend to run every host again.
+
 Set `batch_dir` to the directory printed at startup and use the same environment:
 
 ```bash

@@ -107,6 +107,65 @@ def timestamp() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def batch_settings(args: argparse.Namespace) -> dict[str, str | bool | None]:
+    return {
+        "script": args.script,
+        "confirm": args.confirm,
+        "role": args.role,
+        "os_version": args.os_version,
+        "ronin_settings": str(args.ronin_settings.resolve())
+        if args.ronin_settings
+        else None,
+    }
+
+
+def resume_command(directory: Path, confirm: bool) -> str:
+    command = ["uv", "run", "oneshot_batch.py", "--resume", str(directory)]
+    if confirm:
+        command.append("--confirm")
+    return shlex.join(command)
+
+
+def check_previous_batch(
+    log_root: Path, args: argparse.Namespace, commands: dict[str, HostCommand]
+) -> None:
+    settings = batch_settings(args)
+    for status_file in sorted(
+        log_root.glob("oneshot-batch-*/status.json"), reverse=True
+    ):
+        try:
+            state = json.loads(status_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(state, dict) or any(
+            state.get(key) != value for key, value in settings.items()
+        ):
+            continue
+        hosts = state.get("hosts")
+        if not isinstance(hosts, dict) or hosts.keys() != commands.keys():
+            continue
+        if not all(
+            isinstance(host, dict) and isinstance(host.get("status"), str)
+            for host in hosts.values()
+        ):
+            continue
+        counts = Counter(host["status"] for host in hosts.values())
+        if counts.keys() == {"queued"}:
+            continue
+        summary = ", ".join(f"{count} {status}" for status, count in counts.items())
+        message = f"Matching batch already has saved progress ({summary}) in {status_file.parent}."
+        if counts["queued"]:
+            message += f"\nResume it with:\n  {resume_command(status_file.parent, args.confirm)}"
+        elif counts.keys() - COMPLETED:
+            message += (
+                "\nAfter checking the unfinished hosts, retry them with:\n"
+                f"  {resume_command(status_file.parent, args.confirm)} --retry-incomplete"
+            )
+        raise ValueError(
+            f"{message}\nTo run every host again, add --new-batch to your command."
+        )
+
+
 def save_state(directory: Path, state: dict) -> None:
     temporary = directory / ".status.json.tmp"
     temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
@@ -336,13 +395,7 @@ def run_locked(
                 raise ValueError("invalid host keys in status.json")
         else:
             state = {
-                "script": args.script,
-                "confirm": args.confirm,
-                "role": args.role,
-                "os_version": args.os_version,
-                "ronin_settings": str(args.ronin_settings.resolve())
-                if args.ronin_settings
-                else None,
+                **batch_settings(args),
                 "created_at": timestamp(),
                 "hosts": {
                     host: {
@@ -358,6 +411,11 @@ def run_locked(
             }
             save_state(directory, state)
         print(f"Batch logs: {directory}", flush=True)
+        action = "Resuming saved batch." if args.resume else "Starting a new batch."
+        print(
+            f"{action} Resume command:\n  {resume_command(directory, args.confirm)}",
+            flush=True,
+        )
         control = BatchControl(
             paused=args.tui and not args.start_immediately, concurrency=args.jobs or 1
         )
@@ -411,8 +469,14 @@ def main() -> int:
     parser.add_argument(
         "--os-version", choices=["1804", "2404"], help="for oneshot_linux.sh"
     )
-    parser.add_argument(
+    launch_mode = parser.add_mutually_exclusive_group()
+    launch_mode.add_argument(
         "--resume", type=Path, help="resume a batch from its log directory"
+    )
+    launch_mode.add_argument(
+        "--new-batch",
+        action="store_true",
+        help="start fresh even if an identical batch has saved progress",
     )
     parser.add_argument(
         "--retry-incomplete",
@@ -450,6 +514,7 @@ def main() -> int:
         if (
             args.tui is not None
             or args.resume
+            or args.new_batch
             or args.script
             or args.hosts
             or args.hosts_file
@@ -488,6 +553,8 @@ def main() -> int:
             return run_locked(args.resume.resolve(), args, {})
         commands = host_commands(args)
         log_root = (args.log_dir or SCRIPT_DIR / "logs").resolve()
+        if args.confirm and not args.new_batch:
+            check_previous_batch(log_root, args, commands)
         log_root.mkdir(parents=True, exist_ok=True)
         started = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         directory = Path(mkdtemp(prefix=f"oneshot-batch-{started}-", dir=log_root))

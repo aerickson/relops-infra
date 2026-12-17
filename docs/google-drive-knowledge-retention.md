@@ -2,6 +2,14 @@
 
 Draft proposal · 2026-12-17
 
+## Checkpoint
+
+The local proof of concept is implemented in [`google-drive-retention/scan.py`](../google-drive-retention/scan.py), with [setup and usage instructions](../google-drive-retention/README.md). It requests read-only Drive metadata access and prints a one-time report in the terminal. It covers Google Docs owned by the signed-in user, lists shared docs first, and includes private docs. The pilot is for one account.
+
+Local checks covered pagination, ownership and Shared Drive filtering, sort order, and incomplete searches. A live scan and Workspace authorization have yet to be verified. No OAuth client has been configured for the pilot, and the team is not known to have an existing approved client for this use.
+
+The chosen path is a Google Cloud Desktop app OAuth client in an approved project. Enable the Drive API, configure consent, download the client JSON, and sign in with the pilot work account as described in the README. Google may require Workspace administrator approval for the metadata scope. After the first scan, review the report and decide whether notifications should include private docs and whether recurring reports would be useful. Sheets are a possible later addition.
+
 ## Problem
 
 Runbooks, incident reviews, decision records, and operational spreadsheets often start in someone's My Drive. Teammates may use them for years through links in a wiki or chat. Sharing grants access while the original account retains ownership. If that account is deleted without a transfer, the team can lose the file. A transfer at offboarding can preserve files, but someone still has to identify the important ones and put them where the team can find them. An organization-owned Shared Drive keeps files available when an individual leaves. [Shared Drives and file ownership](https://support.google.com/a/users/answer/7212025) · [Google Drive ownership transfer](https://support.google.com/drive/answer/2494892)
@@ -12,7 +20,7 @@ For team knowledge, the protection is storing the original file in an organizati
 
 ## First version
 
-Pilot with one team member using only their own work account. Run a one-shot scan and deliver a private report to that account. If the report is useful, try a weekly digest of new findings. Use the same per-owner model if more people opt in.
+Pilot with one team member using only their own work account. Run a one-shot scan and print a private report in the terminal. If the report is useful, consider a weekly digest of new findings. Use the same per-owner model if more people opt in.
 
 - Start with untrashed Google Docs that the signed-in account owns outside a Shared Drive. List shared docs first because teammates are more likely to rely on them. Include unshared docs in the initial report so the pilot can assess whether to limit future notifications to shared docs. Add Sheets later if useful.
 - Show the title, link, and sharing status. The finding says where ownership sits. The owner decides whether each file belongs in a Shared Drive.
@@ -31,11 +39,11 @@ trashed = false and 'me' in owners and
 mimeType = 'application/vnd.google-apps.document'
 ```
 
-Request `nextPageToken,incompleteSearch,files(id,name,webViewLink,mimeType,driveId,ownedByMe,shared,modifiedTime)`. Follow page tokens until exhausted. Keep records with `ownedByMe=true` and no `driveId`. Sort shared files first, then by most recently modified. A Shared Drive shortcut to a My Drive file leaves ownership with the target's owner, so the target remains a finding on that owner's scan. [Drive file listing](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list) · [Search query terms](https://developers.google.com/workspace/drive/api/guides/ref-search-terms) · [Shared Drive fields](https://developers.google.com/workspace/drive/api/guides/shared-drives-diffs)
+Request `nextPageToken,incompleteSearch,files(id,name,webViewLink,driveId,ownedByMe,shared,modifiedTime)`. Follow page tokens until exhausted. Keep records with `ownedByMe=true` and no `driveId`. Sort shared files first, then by most recently modified. A Shared Drive shortcut to a My Drive file leaves ownership with the target's owner, so the target remains a finding on that owner's scan. [Drive file listing](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list) · [Search query terms](https://developers.google.com/workspace/drive/api/guides/ref-search-terms) · [Shared Drive fields](https://developers.google.com/workspace/drive/api/guides/shared-drives-diffs)
 
 Use read-only metadata access. Google classifies `drive.metadata.readonly` as restricted, so confirm the organization's OAuth policy before the pilot. File names and links can expose sensitive information by themselves. Keep them in the owner's report. If the pilot adds recurring delivery, retain only the reported file IDs needed to avoid repeat alerts. Keep scan telemetry to counts and errors. [Google Drive API scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
 
-Prototype the one-shot scan with the Apps Script Advanced Drive service or a local command using an approved OAuth client. Apps Script is a candidate for scheduled delivery because a time-driven trigger runs under the account that installed it. Verify the script's actual OAuth scopes if adding a trigger and email delivery. Surface incomplete or failed scans. For recurring delivery, save the IDs as reported only after a complete scan and successful notification. [Advanced Drive service](https://developers.google.com/apps-script/advanced/drive) · [Installable triggers](https://developers.google.com/apps-script/guides/triggers/installable)
+The local command uses a Desktop app OAuth client and opens a browser sign-in on each run. It keeps credentials in memory for the run and surfaces incomplete or failed scans before printing a report. For any future recurring delivery, save the IDs as reported only after a complete scan and successful notification. [Google Drive Python quickstart](https://developers.google.com/workspace/drive/api/quickstart/python)
 
 ## Offboarding follow-up
 

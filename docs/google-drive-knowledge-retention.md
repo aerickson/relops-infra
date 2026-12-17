@@ -14,7 +14,7 @@ For team knowledge, the protection is storing the original file in an organizati
 
 Pilot with one team member using only their own work account. Run a one-shot scan and deliver a private report to that account. If the report is useful, try a weekly digest of new findings. Use the same per-owner model if more people opt in.
 
-- Flag all untrashed Google Docs, Sheets, and Slides that the signed-in account owns outside a Shared Drive. List shared files first because teammates are more likely to rely on them. Include unshared files because private drafts can become important handoff material.
+- Start with untrashed Google Docs that the signed-in account owns outside a Shared Drive. List shared docs first because teammates are more likely to rely on them. Include unshared docs in the initial report so the pilot can assess whether to limit future notifications to shared docs. Add Sheets later if useful.
 - Show the title, link, and sharing status. The finding says where ownership sits. The owner decides whether each file belongs in a Shared Drive.
 - Keep all Drive access read-only. The scanner reads file metadata and delivers a notification. Any file move or access change happens manually in Google Drive.
 
@@ -27,11 +27,8 @@ Example digest entry
 Use Drive API v3 under the participating account. Query `files.list` with `corpora=user`, `spaces=drive`, `supportsAllDrives=true`, and `includeItemsFromAllDrives=true`. Use the following `q` filter.
 
 ```text
-trashed = false and 'me' in owners and (
-  mimeType = 'application/vnd.google-apps.document' or
-  mimeType = 'application/vnd.google-apps.spreadsheet' or
-  mimeType = 'application/vnd.google-apps.presentation'
-)
+trashed = false and 'me' in owners and
+mimeType = 'application/vnd.google-apps.document'
 ```
 
 Request `nextPageToken,incompleteSearch,files(id,name,webViewLink,mimeType,driveId,ownedByMe,shared,modifiedTime)`. Follow page tokens until exhausted. Keep records with `ownedByMe=true` and no `driveId`. Sort shared files first, then by most recently modified. A Shared Drive shortcut to a My Drive file leaves ownership with the target's owner, so the target remains a finding on that owner's scan. [Drive file listing](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list) · [Search query terms](https://developers.google.com/workspace/drive/api/guides/ref-search-terms) · [Shared Drive fields](https://developers.google.com/workspace/drive/api/guides/shared-drives-diffs)
@@ -48,5 +45,5 @@ A future offboarding workflow could use a complete My Drive inventory before acc
 
 1. Confirm that the pilot account can authorize metadata access.
 2. Exercise the scan with a shared My Drive file, a private draft, a file owned by someone else, a real Shared Drive file, a shortcut to an individually owned file, a trashed file, and a response with multiple pages.
-3. Review the first report and count how many findings the pilot owner considers team knowledge. Check whether listing shared files first helps find the important ones.
+3. Review the first report and count how many findings the pilot owner considers team knowledge. Decide whether future notifications should include only shared docs.
 4. Use the results to decide whether to run a weekly digest and invite teammates to opt in.

@@ -33,13 +33,12 @@ HOST_STATES = {
     "gdm_autologin_stall": ("GDM autologin stall", "attention"),
     "in_progress": ("In progress", "accent"),
     "live": ("Worker live", "accent"),
-    "matched": ("Awaiting diagnosis", "muted"),
+    "matched": ("Not diagnosed", "attention"),
     "not_zombie": ("No zombie found", "accent"),
     "preview": ("Preview", "preview"),
     "rebooted": ("Reboot verified", "success"),
     "recovered": ("Recovered", "success"),
     "ssh_restored": ("SSH restored", "success"),
-    "diagnostics_saved": ("Diagnostics saved", "success"),
     "task_resolution_stall": ("Task resolution stall", "attention"),
     "unverified": ("Unverified", "attention"),
     "worker_oom": ("Worker OOM", "attention"),
@@ -48,9 +47,8 @@ HOST_STATES = {
     "zombie": ("Confirmed zombie", "attention"),
 }
 HOST_GROUPS = (
-    ("Recovery in progress", "accent", {"in_progress"}),
     ("Needs attention", "attention", set()),
-    ("Actions completed", "success", {"clock_repaired", "ssh_restored", "diagnostics_saved"}),
+    ("Actions completed", "success", {"clock_repaired", "ssh_restored"}),
     ("Eligible for recovery", "accent", {"eligible"}),
 )
 Line = tuple[str, str]
@@ -189,10 +187,7 @@ def dashboard_lines(status: dict) -> list[Line]:
         lines.append(check_heading(diagnosis, "Worker diagnosis"))
         if query := diagnosis["query"]:
             lines.append((f"    Filter  {query}", "muted"))
-    if fleet_health and not diagnosis and any(event["state"] == "in_progress" for event in hosts.values()):
-        lines.append(("    Diagnosis queued until recovery finishes", "muted"))
-    else:
-        lines.extend(workers)
+    lines.extend(workers)
     return lines
 
 

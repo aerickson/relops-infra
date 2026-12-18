@@ -171,10 +171,8 @@ terminal.
 ./moonshot_medic.py --auto --legacy
 ```
 
-The dashboard shows Medic's phase and recovery mode, followed by per-host
-recovery progress, hosts that need attention, recovery outcomes, and scan details.
-Worker health matches awaiting diagnosis are neutral; diagnosis follows recovery
-and its queued matches are summarized while recovery is in progress. Each check shows when it
+The dashboard shows Medic's phase and recovery mode, followed by hosts that
+need attention, recovery outcomes, and scan details. Each check shows when it
 ran and the exact Fleetroll filter. Worker health & diagnosis lists each host with its worker
 diagnosis and any recovery outcome.
 Between scans, the header counts down to the next scan. Each entry in the

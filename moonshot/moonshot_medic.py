@@ -253,8 +253,6 @@ def log_intervention(check: str, host: str, action: str, outcome: str, reason: s
                 _tui_host_outcome(check, host, "ssh_restored", reason)
             elif action == "Clock fix" and outcome == "verified":
                 _tui_host_outcome(check, host, "clock_repaired", reason)
-            elif action == "Collect diagnostics" and outcome == "saved":
-                _tui_host_outcome(check, host, "diagnostics_saved", reason)
             elif action in ("iLO reset", "Clock fix", "Collect diagnostics") and outcome == "failed":
                 _tui_host_outcome(check, host, outcome, reason)
             elif action == "Recovery" and outcome == "deferred":
@@ -521,7 +519,6 @@ def recover_ilo_batch(hosts: list[str], state: dict,
     reset_urls = {}
     failures = {}
     for host in hosts:
-        _tui_host_outcome(UNREACHABLE_HOST_RECOVERY, host, "in_progress", "Checking iLO power")
         targets = hostname_to_cart([worker_fqdn(host)])
         if not targets:
             log_intervention(_log_recovery_label, host, "Recovery", "deferred", "iLO node mapping unavailable")
@@ -539,7 +536,6 @@ def recover_ilo_batch(hosts: list[str], state: dict,
             failures[host] = failure
         else:
             reset_urls[host] = url
-            _tui_host_outcome(UNREACHABLE_HOST_RECOVERY, host, "in_progress", "iLO reset accepted · checking power")
 
     powered_on = set()
     online = set()
@@ -589,9 +585,6 @@ def recover_ilo_batch(hosts: list[str], state: dict,
             if powered_on:
                 _tui_phase("Waiting for SSH after iLO confirmed power on")
                 ssh_hosts = [host for host in hosts if host in powered_on]
-                for host in ssh_hosts:
-                    _tui_host_outcome(UNREACHABLE_HOST_RECOVERY, host, "in_progress",
-                                      "iLO reset accepted, power on · waiting for SSH")
                 ssh_results = executor.map(
                     lambda host: wait_for_online(worker_fqdn(host), require_ping=False), ssh_hosts,
                 )
@@ -3092,8 +3085,6 @@ def main() -> None:
                         for host in batch:
                             fqdn = worker_fqdn(host)
                             label = short_label(host)
-                            _tui_host_outcome(UNREACHABLE_HOST_RECOVERY, host, "in_progress",
-                                              "Checking clock and collecting diagnostics")
                             ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                             out_file = run_dir / f"{ts}-{label}.md"
 
@@ -3111,8 +3102,6 @@ def main() -> None:
                                     fail_hosts.append(label)
                             except Exception as exc:
                                 err(f"[{label}] unexpected error: {exc}")
-                                _tui_host_outcome(UNREACHABLE_HOST_RECOVERY, host, "failed",
-                                                  f"Unexpected error: {exc}")
                                 fail_hosts.append(label)
                             update_overview_md(state)
                             update_overview_html(state)

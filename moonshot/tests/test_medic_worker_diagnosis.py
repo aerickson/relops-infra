@@ -531,25 +531,6 @@ def test_tui_second_ctrl_c_forces_exit_after_showing_shutdown_instructions(monke
     assert any(line.startswith("Ctrl-C: exit immediately") for line in rendered)
 
 
-def test_tui_prioritizes_active_recovery_and_queues_diagnosis():
-    import moonshot_medic_tui as tui
-
-    check = {"title": "", "summary": "2 hosts matched", "updated_at": "12:42",
-             "alert": False, "query": "healthy=n", "action": "",
-             "hosts": {host: {"state": "matched", "reason": "health match"}
-                       for host in ("ms020", "ms036")}}
-    status = {"fleet_health": check, "recovery_outcomes": {
-        "ms020": {"state": "deferred", "reason": "worker configuration is missing"},
-        "ms036": {"state": "in_progress", "reason": "iLO reset accepted, power on · waiting for SSH"},
-    }}
-    lines = tui.dashboard_lines(status)
-    assert lines[0] == ("Recovery in progress · 1", "accent")
-    assert ("  ms036  In progress · iLO reset accepted, power on · waiting for SSH", "accent") in lines
-    assert ("  ms020  Deferred · worker configuration is missing", "attention") in lines
-    assert ("    Diagnosis queued until recovery finishes", "muted") in lines
-    assert not any("Awaiting diagnosis" in line for line, _ in lines)
-
-
 def test_tui_shows_scan_details_and_dated_single_row_logs(monkeypatch, tmp_path):
     import moonshot_medic_tui as tui
 
@@ -576,7 +557,7 @@ def test_tui_shows_scan_details_and_dated_single_row_logs(monkeypatch, tmp_path)
         (f"  Worker health & diagnosis · 3 hosts matched at scan time · {timestamp}", ""),
         ("    Filter  healthy=n", "muted"),
         ("    ms126  Deferred · SSH audit timed out", "attention"),
-        ("    ms155  Awaiting diagnosis · Fleetroll health match", "muted"),
+        ("    ms155  Not diagnosed · Fleetroll health match", "attention"),
         ("    ms274  Recovered · new boot and worker ready · Task resolution stall (claim-expired task)",
          "success"),
     ]

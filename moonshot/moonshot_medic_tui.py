@@ -125,11 +125,14 @@ def check_heading(result: dict, label: str) -> Line:
     return f"  {text}", "attention" if result["alert"] else ""
 
 
-def worker_lines(fleet_health: dict, diagnosis: dict, outcomes: dict) -> list[Line]:
+def worker_lines(fleet_health: dict, diagnosis: dict, outcomes: dict,
+                 excluded: set[str] | None = None) -> list[Line]:
     matches = fleet_health.get("hosts", {})
     findings = diagnosis.get("hosts", {})
     rows = []
     for host, event in sorted({**matches, **findings, **outcomes}.items()):
+        if host in (excluded or set()):
+            continue
         label, tone = host_state(event["state"])
         reason = event["reason"]
         if host in outcomes and (finding := findings.get(host)):
@@ -146,11 +149,16 @@ def dashboard_lines(status: dict) -> list[Line]:
     fleet_health = status.get("fleet_health") or {}
     diagnosis = status.get("diagnosis") or {}
     outcomes = status.get("diagnosis_outcomes", {})
-    workers = worker_lines(fleet_health, diagnosis, outcomes)
     hosts = {**recovery.get("hosts", {}), **status.get("recovery_outcomes", {})}
+    blocked = {host: event for host, event in diagnosis.get("hosts", {}).items()
+               if event["state"] == "deferred" and host not in outcomes}
+    workers = worker_lines(fleet_health, diagnosis, outcomes, set(blocked))
 
     grouped = {title: [] for title, _, _ in HOST_GROUPS}
     for host, event in sorted(hosts.items()):
+        if (host in blocked and event["state"] == "deferred"
+                and event["reason"] == blocked[host]["reason"]):
+            continue
         state = event["state"]
         label, tone = host_state(state)
         group = next((title for title, _, states in HOST_GROUPS if state in states),
@@ -162,7 +170,16 @@ def dashboard_lines(status: dict) -> list[Line]:
         if rows := grouped[title]:
             lines.extend([(f"{title} · {len(rows)}", tone), *rows, ("", "")])
 
-    if diagnosis and not hosts and not workers and not any(
+    if blocked:
+        lines.append((f"Diagnosis blocked · {len(blocked)}", "muted"))
+        for host, event in sorted(blocked.items()):
+            reason = event["reason"]
+            if reason == "worker configuration is missing":
+                reason = "worker identity/configuration evidence missing"
+            lines.append((f"  {host}  Diagnosis blocked · {reason}", "muted"))
+        lines.append(("", ""))
+
+    if diagnosis and not hosts and not workers and not blocked and not any(
         check.get("alert") for check in (recovery, fleet_health, diagnosis)
     ):
         lines.append(("No hosts flagged in this scan", "success"))

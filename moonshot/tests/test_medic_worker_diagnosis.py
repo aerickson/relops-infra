@@ -550,6 +550,28 @@ def test_tui_prioritizes_active_recovery_and_queues_diagnosis():
     assert not any("Awaiting diagnosis" in line for line, _ in lines)
 
 
+def test_tui_shows_shared_evidence_gap_once_without_claiming_a_fault():
+    import moonshot_medic_tui as tui
+
+    reason = "worker configuration is missing"
+    check = {"title": "", "summary": "1 host matched", "updated_at": "13:11",
+             "alert": False, "query": "healthy=n", "action": "",
+             "hosts": {"ms020": {"state": "matched", "reason": "health match"}}}
+    status = {"fleet_health": check,
+              "recovery_outcomes": {"ms020": {"state": "deferred", "reason": reason}},
+              "diagnosis": {**check, "hosts": {"ms020": {"state": "deferred", "reason": reason}}}}
+    lines = tui.dashboard_lines(status)
+    assert ("Diagnosis blocked · 1", "muted") in lines
+    assert ("  ms020  Diagnosis blocked · worker identity/configuration evidence missing", "muted") in lines
+    assert sum("ms020" in row for row, _ in lines) == 1
+    assert not any("Needs attention" in row for row, _ in lines)
+
+    status["recovery_outcomes"]["ms020"] = {"state": "failed", "reason": "iLO reset failed"}
+    lines = tui.dashboard_lines(status)
+    assert ("  ms020  Failed · iLO reset failed", "error") in lines
+    assert ("  ms020  Diagnosis blocked · worker identity/configuration evidence missing", "muted") in lines
+
+
 def test_tui_shows_scan_details_and_dated_single_row_logs(monkeypatch, tmp_path):
     import moonshot_medic_tui as tui
 
@@ -575,12 +597,12 @@ def test_tui_shows_scan_details_and_dated_single_row_logs(monkeypatch, tmp_path)
     check_2 = [
         (f"  Worker health & diagnosis · 3 hosts matched at scan time · {timestamp}", ""),
         ("    Filter  healthy=n", "muted"),
-        ("    ms126  Deferred · SSH audit timed out", "attention"),
         ("    ms155  Awaiting diagnosis · Fleetroll health match", "muted"),
         ("    ms274  Recovered · new boot and worker ready · Task resolution stall (claim-expired task)",
          "success"),
     ]
     assert tui.dashboard_lines(status)[-len(check_2):] == check_2
+    assert ("  ms126  Diagnosis blocked · SSH audit timed out", "muted") in tui.dashboard_lines(status)
 
     for event in status["activity"]:
         datetime.datetime.strptime(event["time"], "%Y-%m-%d %H:%M:%S")

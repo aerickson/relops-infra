@@ -177,6 +177,8 @@ Worker health matches awaiting diagnosis are neutral; diagnosis follows recovery
 and its queued matches are summarized while recovery is in progress. Each check shows when it
 ran and the exact Fleetroll filter. Worker health & diagnosis lists each host with its worker
 diagnosis and any recovery outcome.
+Hosts blocked before diagnosis appear separately from confirmed problems, with the
+evidence gap or other reason; matching recovery deferrals are shown only once.
 Between scans, the header counts down to the next scan. Each entry in the
 Logs pane starts with the local date and time and occupies one row. Long
 entries end with an ellipsis. The full scan transcript, including filters

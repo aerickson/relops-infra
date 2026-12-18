@@ -189,6 +189,8 @@ and press `End` to resume following the bottom pane. `q` or the first `Ctrl-C` a
 Medic to exit when its current work finishes. Press `Ctrl-C` again to exit
 immediately. The bottom key line shows `r` for recheck during recurring
 runs. Press it during the countdown to start the next scan early.
+Press uppercase `W` to open `OVERVIEW.html` in the default browser on the machine
+running Medic. The dashboard reports when the file or a browser is unavailable.
 A completed preview or one-shot run stays visible until
 you press `q`. Recovery still requires `--confirm`.
 

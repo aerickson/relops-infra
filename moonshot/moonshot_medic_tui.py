@@ -11,11 +11,13 @@ import sys
 import tempfile
 import time
 import unicodedata
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from textwrap import shorten, wrap
 
 STATUS_ENV = "MOONSHOT_MEDIC_TUI_STATUS"
+REPORT_FILE = Path(__file__).resolve().parent / "moonshot_debugging_results" / "OVERVIEW.html"
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SPINNER_FRAMES = "◴◷◶◵"
 SPINNER_INTERVAL = 0.8
@@ -297,6 +299,17 @@ def color_palette() -> dict[str, int]:
     return palette
 
 
+def open_web_report() -> Line:
+    if not REPORT_FILE.is_file():
+        return f"Report not found: {REPORT_FILE}", "attention"
+    try:
+        if webbrowser.open(REPORT_FILE.as_uri()):
+            return "Browser launch requested for HTML report", "success"
+    except (OSError, webbrowser.Error) as exc:
+        return f"Could not open HTML report: {exc}", "attention"
+    return f"Could not open HTML report in a browser: {REPORT_FILE}", "attention"
+
+
 def display(screen, process: subprocess.Popen, status_file: Path, errors: MedicErrors,
             stop_requested: "StopRequest", *, startup_logo: tuple[str, ...] = ()) -> int:
     screen.keypad(True)
@@ -312,6 +325,7 @@ def display(screen, process: subprocess.Popen, status_file: Path, errors: MedicE
     follow = True
     pages = [1, 1]
     failure_time = ""
+    report_message: Line | None = None
     while True:
         errors.read()
         try:
@@ -333,6 +347,7 @@ def display(screen, process: subprocess.Popen, status_file: Path, errors: MedicE
             footer = "Ctrl-C: exit immediately"
         else:
             footer = "q: close" if returncode is not None else "q: stop"
+            footer += " | W: web report"
         if height >= 12 and width >= 36:
             try:
                 content_width = width - 4
@@ -342,7 +357,8 @@ def display(screen, process: subprocess.Popen, status_file: Path, errors: MedicE
                     logo = [("", ""), *logo, ("", "")]
                 else:
                     logo = []
-                results = wrap_lines(dashboard_lines(status), content_width)
+                results = wrap_lines(([report_message, ("", "")] if report_message else [])
+                                     + dashboard_lines(status), content_width)
                 logs_height = max(4, height // 4)
                 main_height = height - 1 - logs_height
                 panes = ((main_height, width, 0, 0),
@@ -367,7 +383,8 @@ def display(screen, process: subprocess.Popen, status_file: Path, errors: MedicE
             footer += " | Tab: pane | ↑/↓: scroll | End: follow"
         else:
             if height > 1 and width > 1:
-                line, tone = status_header(status, returncode, stop_requested.requested, width=width - 1)
+                line, tone = (report_message or status_header(
+                    status, returncode, stop_requested.requested, width=width - 1))
                 screen.addnstr(0, 0, line, width - 1, palette[tone])
             footer += " | Resize for dashboard"
         if can_rescan:
@@ -387,6 +404,8 @@ def display(screen, process: subprocess.Popen, status_file: Path, errors: MedicE
             request_stop(process, stop_requested, escalate=True)
         elif key in (ord("r"), ord("R")) and can_rescan:
             process.send_signal(signal.SIGUSR1)
+        elif key == ord("W") and not stop_requested.requested:
+            report_message = open_web_report()
         elif key == ord("\t"):
             focus = 1 - focus
         elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE, curses.KEY_HOME):

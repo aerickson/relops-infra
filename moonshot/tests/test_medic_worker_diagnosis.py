@@ -506,6 +506,44 @@ def test_tui_rescan_key_only_signals_during_countdown(monkeypatch, tmp_path, wai
         process.send_signal.assert_not_called()
 
 
+@pytest.mark.parametrize("size", [(15, 84), (10, 84)])
+def test_tui_opens_web_report_only_with_uppercase_w(monkeypatch, tmp_path, size):
+    import moonshot_medic_tui as tui
+
+    report = tmp_path / "OVERVIEW.html"
+    report.write_text("<html></html>")
+    monkeypatch.setattr(tui, "REPORT_FILE", report)
+    browser = Mock(return_value=True)
+    monkeypatch.setattr(tui.webbrowser, "open", browser)
+    screen = Mock()
+    screen.getmaxyx.return_value = size
+    screen.getch.side_effect = [ord("w"), ord("W"), ord("q")]
+    process = Mock()
+    process.poll.return_value = 0
+    monkeypatch.setattr(tui.curses, "curs_set", lambda *_: None)
+
+    assert tui.display(screen, process, tmp_path / "status.json", Mock(), tui.StopRequest()) == 0
+    browser.assert_called_once_with(report.as_uri())
+    assert any("W: web report" in call.args[2] for call in screen.addnstr.call_args_list)
+    target = screen.derwin.return_value if size[0] >= 12 else screen
+    assert any("Browser launch requested for HTML report" in call.args[2] for call in target.addnstr.call_args_list)
+
+
+def test_open_web_report_explains_missing_file_and_browser_failure(monkeypatch, tmp_path):
+    import moonshot_medic_tui as tui
+
+    report = tmp_path / "OVERVIEW.html"
+    monkeypatch.setattr(tui, "REPORT_FILE", report)
+    browser = Mock(return_value=False)
+    monkeypatch.setattr(tui.webbrowser, "open", browser)
+    assert tui.open_web_report() == (f"Report not found: {report}", "attention")
+    browser.assert_not_called()
+    report.write_text("<html></html>")
+    assert tui.open_web_report() == (f"Could not open HTML report in a browser: {report}", "attention")
+    browser.side_effect = OSError("browser unavailable")
+    assert tui.open_web_report() == ("Could not open HTML report: browser unavailable", "attention")
+
+
 def test_tui_second_ctrl_c_forces_exit_after_showing_shutdown_instructions(monkeypatch, tmp_path):
     import moonshot_medic_tui as tui
 

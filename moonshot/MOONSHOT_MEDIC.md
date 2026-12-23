@@ -35,7 +35,7 @@ The loop is:
    Each automatic batch also requires a complete historical identity from a
    successful host configuration audit, including its actual override pool.
    The identity must be between four hours and seven days old, with no known
-   contradictions or uncertainty. A failed latest SSH audit is allowed: a hung
+   contradictions or uncertainty, except for the unreachable-host case below. A failed latest SSH audit is allowed: a hung
    host cannot refresh its audit. `--max-identity-age-hours` changes the seven-day
    maximum; Fleetroll itself retains baselines without expiry.
 
@@ -56,6 +56,15 @@ The loop is:
    finished on that exact worker, and Queue must show no active retry on it.
    Failed lookups, unverified task status, unverified override changes, and
    malformed evidence defer recovery.
+
+   For unreachable-host recovery only, Medic can use the retained identity when
+   its sole contradiction is a later observation of missing worker configuration.
+   The identity provenance and contradiction must remain unchanged during the
+   lookup, which must find that exact worker with old activity and no active or
+   unknown task. A missing worker remains deferred in this case. Medic logs when
+   it uses the exception and repeats the checks before reset. This accepts the
+   possibility that the host moved pools after the retained identity was recorded;
+   it does not clear Fleetroll's contradiction.
 
    Unreachable host recovery also requires the connection to the SSH port to time out. A response,
    including a connection refusal, or another connection error skips the host.

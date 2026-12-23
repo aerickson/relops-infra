@@ -1422,8 +1422,27 @@ def show_auto_checks(result: str, *, hosts: list[str] | None = None, action: str
         _tui_result("fleet_health", summary="Skipped · Fleetroll freshness check failed", alert=True)
 
 
+def missing_configuration_exception(record: dict, *, now: datetime.datetime) -> bool:
+    """Recognize only a well-formed, sole missing-configuration contradiction."""
+    baseline = record.get("historical_worker_identity")
+    if not isinstance(baseline, dict) or baseline.get("contradiction_status") != "contradicted":
+        return False
+    reasons = baseline.get("reasons")
+    if not isinstance(reasons, list) or len(reasons) != 1 or not isinstance(reasons[0], dict):
+        return False
+    reason = reasons[0]
+    if reason.get("code") != "worker_configuration_missing" or reason.get("status") != "contradicted":
+        return False
+    try:
+        return _evidence_timestamp(baseline.get("observation_ts")) <= _evidence_timestamp(
+            reason.get("evidence_ts")) <= now
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
 def historical_identity_problem(record: dict, *, now: datetime.datetime,
-                                max_identity_age_hours: int) -> str | None:
+                                max_identity_age_hours: int,
+                                allow_missing_configuration: bool = False) -> str | None:
     """A failed latest SSH audit is allowed; a contradictory baseline is not."""
     if record.get("worker_evidence_schema_version") != WORKER_EVIDENCE_SCHEMA_VERSION:
         return "unsupported worker evidence schema"
@@ -1431,10 +1450,10 @@ def historical_identity_problem(record: dict, *, now: datetime.datetime,
     if not isinstance(baseline, dict) or baseline.get("status") != "present":
         return "no historical worker identity"
     reasons = baseline.get("reasons")
+    exception = allow_missing_configuration and missing_configuration_exception(record, now=now)
     if (baseline.get("collection_status") != "ok"
             or baseline.get("source") != "host_configuration"
-            or baseline.get("contradiction_status") != "none_known"
-            or reasons != []):
+            or (not exception and (baseline.get("contradiction_status") != "none_known" or reasons != []))):
         messages = {
             "worker_configuration_missing": "worker configuration is missing",
             "identity_collection_unusable": "latest host audit could not verify worker identity",
@@ -1479,6 +1498,7 @@ def automatic_recovery_problem(record: dict, *, now: datetime.datetime,
     """Evaluate fresh lookup evidence pinned to the historical worker identity."""
     problem = historical_identity_problem(
         record, now=now, max_identity_age_hours=max_identity_age_hours,
+        allow_missing_configuration=check_1,
     )
     if problem:
         return problem
@@ -1488,6 +1508,8 @@ def automatic_recovery_problem(record: dict, *, now: datetime.datetime,
         return "host identity was successfully observed within the last four hours"
     tc = record.get("taskcluster")
     if isinstance(tc, dict) and tc.get("latest_lookup_status") == "worker_missing":
+        if check_1 and missing_configuration_exception(record, now=now):
+            return "worker missing from last known pool; historical configuration was missing"
         attempt = tc.get("latest_lookup")
         identity = {key: baseline[key] for key in WORKER_IDENTITY_FIELDS}
         if (not isinstance(attempt, dict) or attempt.get("status") != "worker_missing"
@@ -1560,6 +1582,9 @@ def automatic_recovery_problem(record: dict, *, now: datetime.datetime,
         return "missing Taskcluster worker record"
     if raw.get("task_state") in ("running", "pending"):
         return "worker has an active Taskcluster task"
+    if (check_1 and missing_configuration_exception(record, now=now) and raw.get("task_id")
+            and raw.get("task_state") not in ("completed", "failed", "exception")):
+        return "latest Taskcluster task state is unknown"
     return None
 
 
@@ -1590,6 +1615,7 @@ def eligible_auto_hosts(hosts: list[str], *, freshness_seconds: int,
                     problem = historical_identity_problem(
                         before.get(host, {}), now=now,
                         max_identity_age_hours=max_identity_age_hours,
+                        allow_missing_configuration=check_1,
                     )
                 if problem:
                     warn(f"Skipping {short_label(host)}: {problem}")
@@ -1624,6 +1650,20 @@ def eligible_auto_hosts(hosts: list[str], *, freshness_seconds: int,
                 if decisions is not None:
                     decisions[host] = {"reason": reason}
                 continue
+            before_baseline = before[host].get("historical_worker_identity", {})
+            after_baseline = after.get(host, {}).get("historical_worker_identity", {})
+            before_exception = check_1 and missing_configuration_exception(before[host], now=now)
+            after_exception = check_1 and missing_configuration_exception(after.get(host, {}), now=now)
+            if (before_exception or after_exception) and (
+                not before_exception or not after_exception
+                or before_baseline.get("provenance") != after_baseline.get("provenance")
+                or before_baseline.get("reasons") != after_baseline.get("reasons")
+            ):
+                reason = "historical identity or contradiction changed during Taskcluster lookup"
+                warn(f"Skipping {short_label(host)}: {reason}")
+                if decisions is not None:
+                    decisions[host] = {"reason": reason}
+                continue
             problem = automatic_recovery_problem(
                 after.get(host, {}), now=now, lookup_started=started,
                 freshness_seconds=freshness_seconds,
@@ -1651,6 +1691,7 @@ def eligible_auto_hosts(hosts: list[str], *, freshness_seconds: int,
                 reason = ("worker missing and Queue confirms the last known run finished" if missing and check_1 else
                           "fresh exact-identity lookup confirms worker missing" if missing else
                           "fresh exact-identity lookup confirms post-restart activity" if activity_since else
+                          "fresh exact-identity lookup confirms old activity; historical configuration missing" if after_exception else
                           "fresh exact-identity lookup confirms old Taskcluster activity")
                 decisions[host] = {
                     "reason": problem or reason, "taskcluster": evidence,
@@ -1658,6 +1699,9 @@ def eligible_auto_hosts(hosts: list[str], *, freshness_seconds: int,
             if problem:
                 warn(f"Skipping {short_label(host)}: {problem}")
             else:
+                if after_exception:
+                    info(f"[{short_label(host)}] Using historical identity despite recorded missing configuration; "
+                         "fresh Taskcluster lookup confirms old activity")
                 allowed.append(host)
         return allowed
     except (OSError, subprocess.SubprocessError, ValueError) as exc:

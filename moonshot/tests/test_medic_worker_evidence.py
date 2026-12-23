@@ -76,6 +76,83 @@ def problem(record, **kwargs):
     )
 
 
+def mark_missing_configuration(evidence):
+    evidence["historical_worker_identity"].update(
+        contradiction_status="contradicted",
+        reasons=[{"code": "worker_configuration_missing", "status": "contradicted", "evidence_ts": stamp(hours=7)}],
+    )
+
+
+def test_missing_configuration_exception_is_limited_to_unreachable_recovery(evidence, fleetroll, capsys):
+    mark_missing_configuration(evidence)
+    original = deepcopy(evidence["historical_worker_identity"])
+    decisions = {}
+    assert mm.eligible_auto_hosts([HOST], freshness_seconds=900, max_identity_age_hours=168,
+                                  check_1=True, decisions=decisions) == [HOST]
+    assert evidence["historical_worker_identity"] == original
+    assert "historical configuration missing" in decisions[HOST]["reason"]
+    assert "Using historical identity" in capsys.readouterr().out
+    assert mm.eligible_auto_hosts([HOST], freshness_seconds=900, max_identity_age_hours=168) == []
+
+
+@pytest.mark.parametrize("change", ["extra_reason", "wrong_status", "missing_time", "future_time", "old_time"])
+def test_missing_configuration_exception_rejects_other_or_invalid_evidence(evidence, change):
+    mark_missing_configuration(evidence)
+    reasons = evidence["historical_worker_identity"]["reasons"]
+    if change == "extra_reason":
+        reasons.append({"code": "override_change_unverified", "status": "contradicted"})
+    elif change == "wrong_status":
+        reasons[0]["status"] = "uncertain"
+    elif change == "missing_time":
+        reasons[0].pop("evidence_ts")
+    elif change == "future_time":
+        reasons[0]["evidence_ts"] = stamp(hours=-1)
+    else:
+        reasons[0]["evidence_ts"] = stamp(hours=9)
+    assert problem(evidence, check_1=True)
+
+
+@pytest.mark.parametrize("change", ["missing_worker", "active", "unknown_task", "recent", "wrong_identity"])
+def test_missing_configuration_exception_keeps_fresh_task_guards(evidence, monkeypatch, change):
+    mark_missing_configuration(evidence)
+    tc = evidence["taskcluster"]
+    if change == "missing_worker":
+        set_missing_worker(evidence, monkeypatch)
+    elif change == "active":
+        tc["record"]["task_state"] = "running"
+    elif change == "unknown_task":
+        tc["record"].update(task_id="task", task_state=None)
+    elif change == "recent":
+        tc["last_date_active"] = stamp(seconds=10)
+    else:
+        tc["identity"]["worker_type"] = "another-pool"
+    assert problem(evidence, check_1=True)
+
+
+@pytest.mark.parametrize("change", ["reason", "provenance", "cleared"])
+def test_missing_configuration_exception_blocks_changes_during_lookup(evidence, fleetroll, monkeypatch, change):
+    mark_missing_configuration(evidence)
+    command = mm._fleetroll_command
+
+    def change_after_lookup(*args, **kwargs):
+        result = command(*args, **kwargs)
+        if args[:2] == ("gather", "tc"):
+            baseline = evidence["historical_worker_identity"]
+            if change == "reason":
+                baseline["reasons"][0]["evidence_ts"] = stamp(hours=6)
+            elif change == "provenance":
+                baseline["provenance"]["override_present"] = False
+            else:
+                baseline.update(contradiction_status="none_known", reasons=[])
+        return result
+
+    monkeypatch.setattr(mm, "_fleetroll_command", change_after_lookup)
+    decisions = {}
+    assert mm.eligible_auto_hosts([HOST], freshness_seconds=900, max_identity_age_hours=168,
+                                  check_1=True, decisions=decisions) == []
+    assert "changed during Taskcluster lookup" in decisions[HOST]["reason"]
+
+
 def test_unreachable_override_worker_with_confirmed_inactivity_is_eligible(evidence):
     assert problem(evidence) is None
 

@@ -1455,21 +1455,27 @@ def historical_identity_problem(record: dict, *, now: datetime.datetime,
             or baseline.get("source") != "host_configuration"
             or (not exception and (baseline.get("contradiction_status") != "none_known" or reasons != []))):
         messages = {
-            "worker_configuration_missing": "worker configuration is missing",
-            "identity_collection_unusable": "latest host audit could not verify worker identity",
-            "observation_conflict": "host audits disagree on worker configuration",
-            "configured_destination_unresolved": "could not resolve the configured worker pool",
-            "configured_destination_mismatch": "observed worker identity disagrees with the configured pool",
-            "override_application_unconfirmed": "Puppet has not confirmed the worker configuration",
-            "override_change_unverified": "override change remains unverified",
+            "worker_configuration_missing": "historical audit reported worker configuration missing",
+            "identity_collection_unusable": "host audit could not verify worker identity",
+            "observation_conflict": "host audits reported conflicting worker configuration",
+            "configured_destination_unresolved": "configured worker pool could not be resolved",
+            "configured_destination_mismatch": "observed worker identity disagreed with the configured pool",
+            "override_application_unconfirmed": "Puppet had not confirmed the worker configuration",
+            "override_change_unverified": "override change was unverified",
         }
         details = []
         if isinstance(reasons, list):
             for reason in reasons:
                 code = reason.get("code") if isinstance(reason, dict) else None
                 if isinstance(code, str) and code in messages:
-                    details.append(messages[code])
-        return " · ".join(details) or "could not verify historical worker identity"
+                    try:
+                        stamp = _evidence_timestamp(reason.get("evidence_ts"))
+                        when = stamp.astimezone(datetime.UTC).strftime("%Y-%m-%d %H:%M UTC")
+                    except (ValueError, TypeError, OverflowError):
+                        when = "time unknown"
+                    details.append(f"{messages[code]} ({when})")
+        return ("historical identity blocked: " + " · ".join(details)
+                if details else "could not verify historical worker identity")
     identity = {key: baseline.get(key) for key in WORKER_IDENTITY_FIELDS}
     if not all(isinstance(value, str) and value.strip() for value in identity.values()):
         return "historical identity is incomplete"

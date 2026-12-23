@@ -188,6 +188,8 @@ ran and the exact Fleetroll filter. Worker health & diagnosis lists each host wi
 diagnosis and any recovery outcome.
 Hosts blocked before diagnosis appear separately from confirmed problems, with the
 evidence gap or other reason; matching recovery deferrals are shown only once.
+Historical identity blocks include the evidence time in UTC when available, so
+an older configuration observation is not mistaken for a current finding.
 Between scans, the header counts down to the next scan. Each entry in the
 Logs pane starts with the local date and time and occupies one row. Long
 entries end with an ellipsis. The full scan transcript, including filters

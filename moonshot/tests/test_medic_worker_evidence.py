@@ -324,12 +324,41 @@ def test_incomplete_or_mismatched_evidence_fails_closed(evidence, path, value):
 
 @pytest.mark.parametrize("reasons,expected", [
     ([{"code": "override_application_unconfirmed"}, {"code": "override_change_unverified"}],
-     "Puppet has not confirmed the worker configuration · override change remains unverified"),
+     "historical identity blocked: Puppet had not confirmed the worker configuration (time unknown) · "
+     "override change was unverified (time unknown)"),
     ([{"code": "unrecognized_reason"}], "could not verify historical worker identity"),
 ])
 def test_historical_worker_identity_deferral_explains_fleetroll_evidence(evidence, reasons, expected):
     evidence["historical_worker_identity"].update(contradiction_status="contradicted", reasons=reasons)
     assert problem(evidence) == expected
+
+
+@pytest.mark.parametrize("evidence_ts,expected", [
+    ("2026-12-19T23:07:15.484925+00:00", "2026-12-19 23:07 UTC"),
+    ("2026-12-19T17:07:15-06:00", "2026-12-19 23:07 UTC"),
+    (None, "time unknown"),
+    ("not-a-timestamp", "time unknown"),
+])
+def test_missing_configuration_deferral_describes_historical_observation(evidence, evidence_ts, expected):
+    mark_missing_configuration(evidence)
+    evidence["historical_worker_identity"]["reasons"][0]["evidence_ts"] = evidence_ts
+    assert problem(evidence) == f"historical identity blocked: historical audit reported worker configuration missing ({expected})"
+
+
+def test_historical_deferral_is_explained_once_in_dashboard(evidence):
+    import moonshot_medic_tui as tui
+
+    mark_missing_configuration(evidence)
+    reason = problem(evidence)
+    check = {"title": "", "summary": "1 host matched", "updated_at": "12:00:00",
+             "alert": False, "query": "healthy=n", "action": "", "hosts": {}}
+    event = {"state": "deferred", "reason": reason}
+    status = {"fleet_health": check, "recovery_outcomes": {"ms017": event},
+              "diagnosis": {**check, "hosts": {"ms017": event}}}
+    rows = tui.dashboard_lines(status)
+    assert ("  ms017  Diagnosis blocked · historical identity blocked: historical audit reported worker configuration missing "
+            "(2026-11-05 05:00 UTC)", "muted") in rows
+    assert sum("ms017" in row for row, _ in rows) == 1
 
 
 @pytest.mark.parametrize("age,eligible", [(3, False), (8, True), (168, True), (169, False), (-1, False)])
